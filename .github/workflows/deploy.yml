@@ -1,15 +1,7 @@
 name: Deploy Node.js Backend
 
 on:
-  push:
-    branches:
-      - main
-      - development
-  pull_request:
-    branches:
-      - main
-    types:
-      - closed
+  # Auto-deploy on push/PR disabled for now; trigger manually via workflow_dispatch
   workflow_dispatch:
 
 jobs:
