@@ -23,9 +23,9 @@ const zlib = require('zlib');
 const { MongoClient } = require('mongodb');
 require('dotenv').config();
 
-const MONGO_URI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/web_postalwiki';
+const MONGO_URI = process.env.MONGODB_URI || process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/web_postalwiki';
 const DB_NAME = process.env.DB_NAME || 'web_postalwiki';
-const COLLECTION_NAME = 'screenshot_url';
+const COLLECTION_NAME = 'screenshot_urls';
 
 const args = process.argv.slice(2);
 const getArg = (prefix, fallback) => {
