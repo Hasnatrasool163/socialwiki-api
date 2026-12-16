@@ -15,7 +15,7 @@ const { getRedisClient, isRedisReady } = require('../../config/redis');
 const logger = require('../../config/logger');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'secret_key_change_in_production';
-const ACCESS_TOKEN_EXPIRY = '15m';
+const ACCESS_TOKEN_EXPIRY = '7d';
 const REFRESH_TOKEN_EXPIRY = '7d';
 
 // In-memory fallback if Redis is down
@@ -32,7 +32,8 @@ function createAccessToken(user) {
             level: user.level || 'free',
             plan: user.plan || 'pending',
             isVerified: !!user.isVerified,
-            isApproved: !!user.isApproved
+            isApproved: !!user.isApproved,
+            contentMaturityFilter: user.contentMaturityFilter || 'safe_mature'
         },
         JWT_SECRET,
         { expiresIn: ACCESS_TOKEN_EXPIRY }
@@ -171,7 +172,7 @@ const REFRESH_COOKIE_OPTIONS = {
     httpOnly: true,
     secure: process.env.NODE_ENV === 'production',
     sameSite: 'strict',
-    path: '/api/auth',
+    path: '/api',
     maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
 };
 

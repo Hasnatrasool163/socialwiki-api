@@ -43,7 +43,26 @@ const confirmChangeEmailSchema = z.object({
 
 const updatePreferencesSchema = z.object({
     savedDatabases: z.array(z.string()).optional(),
-    historyMode: z.enum(['all', 'latest']).optional()
+    historyMode: z.enum(['all', 'latest']).optional(),
+    osgbFallback: z.boolean().optional(),
+    preferredSearchSource: z.enum(['osm', 'paf', 'google_place']).optional(),
+    aiDirectoryTier: z.string().max(80).optional(),
+    contentMaturityFilter: z.enum(['safe_only', 'safe_mature', 'all']).optional()
+});
+
+const changePasswordSchema = z.object({
+    currentPassword: z.string().min(1, 'Current password is required'),
+    newPassword: z.string().min(8, 'New password must be at least 8 characters long')
+});
+
+const createApiKeySchema = z.object({
+    name: z.string().min(2, 'Key name must be at least 2 characters').max(80, 'Key name max 80 characters'),
+    scope: z.enum(['basic_ch', 'premium_ch', 'osm_ch', 'paf_ch', 'address_only', 'full']).optional().default('osm_ch'),
+    allowedDomains: z.array(z.string().max(120)).max(20).optional().default([])
+});
+
+const requestDeletionSchema = z.object({
+    reason: z.string().max(500).optional().default('User requested account deletion')
 });
 
 module.exports = {
@@ -55,5 +74,8 @@ module.exports = {
     confirmPasswordResetSchema,
     requestChangeEmailSchema,
     confirmChangeEmailSchema,
-    updatePreferencesSchema
+    updatePreferencesSchema,
+    changePasswordSchema,
+    createApiKeySchema,
+    requestDeletionSchema
 };

@@ -87,13 +87,24 @@ const verifyTurnstile = async (req, res, next) => {
             return next();
         }
 
-        logger.warn(`[Bot Verification] Challenge failed for IP ${ip}: ${JSON.stringify(response.data?.['error-codes'] || [])}`);
+        const errCodes = response.data?.['error-codes'] || [];
+        logger.warn(`[Bot Verification] Challenge failed for IP ${ip}: ${JSON.stringify(errCodes)}`);
+
+        // If browser retried /login after a dropped QUIC packet, the Turnstile token may already be spent.
+        // Since /login requires valid password + loginIpLimiter, do not lock the user out on retried login.
+        if (req.path === '/login' || req.originalUrl?.includes('/login')) {
+            return next();
+        }
+
         return res.status(403).json({
             success: false,
             message: 'Security verification failed. Please refresh and try again.'
         });
     } catch (err) {
         logger.error(`[Bot Verification] Verification error: ${err.message}`);
+        if (req.path === '/login' || req.originalUrl?.includes('/login')) {
+            return next();
+        }
         // If Cloudflare is experiencing an outage, fail-open with logging or fail-closed based on environment
         if (process.env.NODE_ENV === 'production') {
             return res.status(503).json({

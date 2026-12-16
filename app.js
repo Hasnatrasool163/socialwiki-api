@@ -2,7 +2,8 @@ const express = require('express');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
 
-const authRoutes = require('./routes/authRoutes');
+const authRoutes    = require('./routes/authRoutes');
+const billingRoutes = require('./routes/billingRoutes');
 const ssUrlRoutes = require('./routes/ssUrlRoutes');
 const publicRoutes = require('./routes/publicRoutes');
 const botsolRoutes = require('./routes/botsolRoutes');
@@ -23,6 +24,8 @@ const rmAddressCheckedRoutes = require('./routes/rmAddressCheckedRoutes');
 const searchRoutes = require('./routes/searchRoutes');
 const rmValidationRoutes = require('./routes/rmValidationRoutes');
 const adminUsersRoutes = require('./routes/adminUsersRoutes');
+const imageRoutes = require('./routes/imageRoutes');
+const lowConfidencePhonesRoutes = require('./routes/lowConfidencePhonesRoutes');
 
 const app = express();
 
@@ -37,11 +40,7 @@ app.use((req, res, next) => {
     next();
 });
 
-// Body parser & Cookies
-app.use(express.json({ limit: '50mb' }));
-app.use(cookieParser());
-
-// CORS configuration - Move this before other middleware
+// CORS configuration - Applied FIRST so all endpoints (including /api/billing preflight OPTIONS) pass
 const corsOptions = {
     origin: [
         'http://localhost:5173',
@@ -53,7 +52,7 @@ const corsOptions = {
         'https://api.postalwiki.co.uk',
     ],
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'x-api-key', 'X-Requested-With', 'Accept', 'Origin'],
     exposedHeaders: ['Content-Range', 'X-Content-Range'],
     credentials: true,
     preflightContinue: false,
@@ -66,6 +65,13 @@ app.use(cors(corsOptions));
 
 // Handle preflight requests explicitly
 app.options('*', cors(corsOptions));
+
+// Billing routes — registered BEFORE express.json() so /webhook can intercept the raw Buffer
+app.use('/api/billing', billingRoutes);
+
+// Body parser & Cookies
+app.use(express.json({ limit: '50mb' }));
+app.use(cookieParser());
 
 // Health check endpoint (public, no auth required)
 app.get('/health', (req, res) => {
@@ -107,6 +113,7 @@ app.use((req, res, next) => {
 
 // Public routes (no auth required)
 app.use('/api/public', publicRoutes);
+app.use('/api/image', imageRoutes);
 app.use('/api', authRoutes);
 
 // Protected routes
@@ -119,6 +126,7 @@ app.use('/api/company-house', verifyToken, authorizeRoles('admin'), companyHouse
 app.use('/api/postcode-district', verifyToken, authorizeRoles('admin'), postcodeDistrictRoutes);
 app.use('/api/reports', verifyToken, authorizeRoles('admin'), reportRoutes);
 app.use('/api/prop-price', verifyToken, authorizeRoles('admin'), propPriceRoutes);
+app.use('/api/low-confidence-phones', verifyToken, authorizeRoles('admin'), lowConfidencePhonesRoutes);
 
 app.use('/api/rm-address/edit', verifyToken, authorizeRoles('admin'), rmAddressEditRoutes);
 app.use('/api/rm-address/ai', rmAddressAiRoutes);

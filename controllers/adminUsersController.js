@@ -5,7 +5,14 @@ const UsageDaily = require('../models/UsageDaily');
 const SearchEvent = require('../models/SearchEvent');
 const NotFoundQueue = require('../models/NotFoundQueue');
 const { logAdminAction } = require('../services/audit/auditService');
-const { TIER_CONSTANTS, LEVEL_PLAN_MAPPING } = require('../services/limiter/tierConstants');
+const {
+    TIER_CONSTANTS,
+    LEGACY_TIER_FALLBACKS,
+    ACCESS_MODES,
+    LEVEL_PLAN_MAPPING,
+    getTierConfig,
+    resolveUserEntitlements
+} = require('../services/limiter/tierConstants');
 const { hashPassword, generateSecureToken } = require('../utils/cryptoUtils');
 const { getRedisClient, isRedisReady } = require('../config/redis');
 const {
@@ -15,6 +22,7 @@ const {
     toUsageDailyDTO,
     toNotFoundDTO
 } = require('../utils/adminDto');
+const { clearEntitlementCache } = require('../services/rmTierGuard');
 
 function sanitizeText(str) {
     if (!str) return '';
@@ -54,6 +62,14 @@ exports.listUsers = async (req, res) => {
 
         if (req.query.plan && req.query.plan !== 'all') {
             filter.plan = req.query.plan;
+        }
+
+        if (req.query.hasSocialBoltOn !== undefined && req.query.hasSocialBoltOn !== 'all') {
+            filter.hasSocialBoltOn = req.query.hasSocialBoltOn === 'true';
+        }
+
+        if (req.query.addressTier && req.query.addressTier !== 'all') {
+            filter.addressTier = req.query.addressTier;
         }
 
         if (req.query.isApproved !== undefined && req.query.isApproved !== 'all') {
@@ -197,11 +213,15 @@ exports.getUserDetail = async (req, res) => {
         const currentMonthData = monthlyStats.find(m => m._id === currentMonthPrefix);
         const searchesThisMonth = currentMonthData ? currentMonthData.totalSearches : 0;
 
-        const tierInfo = TIER_CONSTANTS[user.level] || TIER_CONSTANTS.free;
+        const tierInfo = getTierConfig(user.level);
+        const { addressTier, hasSocialBoltOn, accessModeLabel } = resolveUserEntitlements(user);
         const allowance = {
             level: user.level,
             plan: user.plan,
             label: tierInfo.label,
+            addressTier,
+            hasSocialBoltOn,
+            accessModeLabel,
             monthlyLimit: tierInfo.monthlySearchLimit,
             dailyLimit: tierInfo.dailySearchLimit,
             usedThisMonth: searchesThisMonth,
@@ -457,17 +477,124 @@ exports.getNotFoundDetail = async (req, res) => {
  * 6. GET /api/admin/users/tiers
  * Exposes single source of truth tier constants & level mappings to frontend.
  */
-exports.getTiers = (req, res) => {
+exports.getTiers = async (req, res) => {
+    const { CREDIT_PACK_CONFIG } = require('../services/limiter/tierConstants');
+    const { getGooglePlacesPlatformUsage } = require('../services/limiter/rateLimiterService');
+    const googlePlacesPlatformMonthly = await getGooglePlacesPlatformUsage().catch(() => null);
     res.json({
         success: true,
         tiers: TIER_CONSTANTS,
-        mappings: LEVEL_PLAN_MAPPING
+        legacyTiers: LEGACY_TIER_FALLBACKS,
+        accessModes: ACCESS_MODES,
+        mappings: LEVEL_PLAN_MAPPING,
+        creditPackConfig: CREDIT_PACK_CONFIG,
+        googlePlacesPlatformMonthly
     });
 };
 
 // ============================================================================
 // STAGE 2: ACTIONS THAT MODIFY DATA
 // ============================================================================
+
+/**
+ * 6b. POST /api/admin/users
+ * Direct creation of a user/test account by an administrator for any row of the matrix.
+ */
+exports.createUser = async (req, res) => {
+    try {
+        const {
+            email,
+            password,
+            level = 'free',
+            addressMode,
+            addressTier,
+            hasSocialBoltOn,
+            isApproved = true,
+            isVerified = true,
+            walletBalance = 0,
+            osgbBalance = 0
+        } = req.body || {};
+
+        if (!email || typeof email !== 'string' || !email.includes('@')) {
+            return res.status(400).json({ success: false, message: 'A valid email address is required.' });
+        }
+        if (!password || typeof password !== 'string' || password.length < 8) {
+            return res.status(400).json({ success: false, message: 'Password must be at least 8 characters long.' });
+        }
+
+        const cleanEmail = email.trim().toLowerCase();
+        const existing = await User.findOne({ $or: [{ email: cleanEmail }, { username: cleanEmail }] });
+        if (existing) {
+            return res.status(400).json({ success: false, message: 'An account with this email address already exists.' });
+        }
+
+        const mapped = LEVEL_PLAN_MAPPING[level] || LEVEL_PLAN_MAPPING.free;
+        const resolvedAddrMode = (addressMode || addressTier) === 'premium' ? 'premium' : (mapped.addressTier || 'basic');
+        const resolvedSocial = typeof hasSocialBoltOn === 'boolean' ? hasSocialBoltOn : Boolean(mapped.hasSocialBoltOn);
+        const approvedFlag = Boolean(isApproved);
+        const verifiedFlag = Boolean(isVerified || approvedFlag);
+
+        const { getNextUtcResets } = require('../services/limiter/tierConstants');
+        const { dayResetAt, weekResetAt, monthResetAt } = getNextUtcResets(new Date());
+
+        const newUser = new User({
+            username: cleanEmail,
+            email: cleanEmail,
+            password: await hashPassword(password),
+            role: 'user',
+            level: mapped.level,
+            plan: approvedFlag ? mapped.plan : 'pending',
+            status: approvedFlag ? 'approved' : 'pending',
+            addressMode: resolvedAddrMode,
+            addressTier: resolvedAddrMode,
+            hasSocialBoltOn: resolvedSocial,
+            isVerified: verifiedFlag,
+            emailVerified: verifiedFlag,
+            emailVerifiedAt: verifiedFlag ? new Date() : null,
+            isApproved: approvedFlag,
+            approvedAt: approvedFlag ? new Date() : null,
+            approvedBy: approvedFlag ? req.user.id : null,
+            isBlocked: false,
+            quotaCounters: {
+                day: { used: 0, resetAt: dayResetAt },
+                week: { used: 0, resetAt: weekResetAt },
+                month: { used: 0, resetAt: monthResetAt }
+            },
+            walletBalance: Number(walletBalance || 0),
+            osgbBalance: Number(osgbBalance || 0),
+            osgbFallback: true,
+            savedDatabases: ['rm', 'company'],
+            historyMode: 'latest',
+            trialStartedAt: new Date()
+        });
+
+        await newUser.save();
+
+        await logAdminAction({
+            adminId: req.user.id,
+            adminEmail: req.user.username || 'admin',
+            action: 'user_create',
+            targetId: newUser._id,
+            targetType: 'User',
+            details: {
+                email: cleanEmail,
+                level: newUser.level,
+                addressMode: newUser.addressMode,
+                hasSocialBoltOn: newUser.hasSocialBoltOn,
+                status: newUser.status
+            },
+            ip: req.realIp
+        });
+
+        res.status(201).json({
+            success: true,
+            message: `Test account ${cleanEmail} created on ${newUser.level} (${newUser.addressMode}${newUser.hasSocialBoltOn ? ' + Social' : ''}).`,
+            data: toUserSummaryDTO(newUser)
+        });
+    } catch (err) {
+        res.status(400).json({ success: false, message: err.message });
+    }
+};
 
 /**
  * 7. POST /api/admin/users/:id/approve
@@ -481,18 +608,31 @@ exports.approveUser = async (req, res) => {
         if (!user) return res.status(404).json({ success: false, message: 'User not found' });
         if (user.role === 'admin') return res.status(400).json({ success: false, message: 'Cannot modify admin status' });
 
-        const before = { isApproved: user.isApproved, plan: user.plan, level: user.level };
+        const before = { isApproved: user.isApproved, isVerified: user.isVerified, status: user.status, plan: user.plan, level: user.level };
 
         user.isApproved = true;
+        user.status = 'approved';
+        user.isBlocked = false;
         user.approvedAt = new Date();
         user.approvedBy = req.user.id;
 
+        // Admin approval also marks the account verified and backfills missing email from username
+        user.isVerified = true;
+        user.emailVerified = true;
+        if (!user.emailVerifiedAt) {
+            user.emailVerifiedAt = new Date();
+        }
+        if (!user.email && user.username && user.username.includes('@')) {
+            user.email = user.username.trim().toLowerCase();
+        }
+
         if (user.plan === 'pending') {
-            user.plan = 'free';
-            user.level = 'free';
+            user.plan = user.level || 'free';
+            if (!user.level) user.level = 'free';
         }
 
         await user.save();
+        clearEntitlementCache(user._id);
 
         await logAdminAction({
             adminId: req.user.id,
@@ -500,11 +640,11 @@ exports.approveUser = async (req, res) => {
             action: 'user_approve',
             targetId: user._id,
             targetType: 'User',
-            details: { before, after: { isApproved: true, plan: user.plan, level: user.level } },
+            details: { before, after: { isApproved: true, isVerified: true, status: 'approved', plan: user.plan, level: user.level } },
             ip: req.realIp
         });
 
-        res.json({ success: true, message: 'User approved successfully' });
+        res.json({ success: true, message: 'User approved and verified successfully' });
     } catch (err) {
         res.status(400).json({ success: false, message: err.message });
     }
@@ -524,15 +664,18 @@ exports.rejectUser = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Cannot reject admin accounts' });
         }
 
-        const before = { isBlocked: user.isBlocked, blockReason: user.blockReason };
+        const before = { isBlocked: user.isBlocked, status: user.status, blockReason: user.blockReason };
 
         user.isBlocked = true;
+        user.isApproved = false;
+        user.status = 'rejected';
         user.blockReason = 'rejected';
         user.blockedAt = new Date();
         user.blockedBy = req.user.id;
         user.tokenRevokedBefore = new Date();
         user.refreshTokenFamily = generateSecureToken();
         await user.save();
+        clearEntitlementCache(user._id);
 
         // Revoke session in Redis
         const redis = getRedisClient();
@@ -546,7 +689,7 @@ exports.rejectUser = async (req, res) => {
             action: 'user_reject',
             targetId: user._id,
             targetType: 'User',
-            details: { before, after: { isBlocked: true, blockReason: 'rejected' } },
+            details: { before, after: { isBlocked: true, status: 'rejected', blockReason: 'rejected' } },
             ip: req.realIp
         });
 
@@ -577,16 +720,18 @@ exports.blockUser = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Administrators cannot be blocked.' });
         }
 
-        const before = { isBlocked: user.isBlocked, blockReason: user.blockReason };
+        const before = { isBlocked: user.isBlocked, status: user.status, blockReason: user.blockReason };
         const reason = sanitizeText(req.body.reason || 'administrative_block');
 
         user.isBlocked = true;
+        user.status = 'suspended';
         user.blockedAt = new Date();
         user.blockedBy = req.user.id;
         user.blockReason = reason;
         user.tokenRevokedBefore = new Date();
         user.refreshTokenFamily = generateSecureToken();
         await user.save();
+        clearEntitlementCache(user._id);
 
         // Immediate Redis kill-switch and cache eviction
         const redis = getRedisClient();
@@ -603,11 +748,11 @@ exports.blockUser = async (req, res) => {
             action: 'user_block',
             targetId: user._id,
             targetType: 'User',
-            details: { before, after: { isBlocked: true, blockReason: reason } },
+            details: { before, after: { isBlocked: true, status: 'suspended', blockReason: reason } },
             ip: req.realIp
         });
 
-        res.json({ success: true, message: 'Account blocked and sessions revoked' });
+        res.json({ success: true, message: 'Account suspended and sessions revoked' });
     } catch (err) {
         res.status(400).json({ success: false, message: err.message });
     }
@@ -624,13 +769,15 @@ exports.unblockUser = async (req, res) => {
         const user = await User.findById(id);
         if (!user) return res.status(404).json({ success: false, message: 'User not found' });
 
-        const before = { isBlocked: user.isBlocked, blockReason: user.blockReason };
+        const before = { isBlocked: user.isBlocked, status: user.status, blockReason: user.blockReason };
 
         user.isBlocked = false;
+        user.status = user.isApproved ? 'approved' : 'pending';
         user.blockedAt = null;
         user.blockedBy = null;
         user.blockReason = null;
         await user.save();
+        clearEntitlementCache(user._id);
 
         // Clear revocation flag so user can log in fresh
         const redis = getRedisClient();
@@ -647,7 +794,7 @@ exports.unblockUser = async (req, res) => {
             action: 'user_unblock',
             targetId: user._id,
             targetType: 'User',
-            details: { before, after: { isBlocked: false } },
+            details: { before, after: { isBlocked: false, status: user.status } },
             ip: req.realIp
         });
 
@@ -663,7 +810,7 @@ exports.unblockUser = async (req, res) => {
 exports.changeUserLevel = async (req, res) => {
     try {
         const { id } = req.params;
-        const { newLevel } = req.body;
+        const { newLevel, addressTier, addressMode, hasSocialBoltOn, walletBalance, osgbBalance } = req.body;
         if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ success: false, message: 'Invalid user ID' });
 
         if (String(id) === String(req.user.id)) {
@@ -676,16 +823,55 @@ exports.changeUserLevel = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Administrator accounts cannot be modified.' });
         }
 
-        const mapped = LEVEL_PLAN_MAPPING[newLevel];
+        const before = {
+            level: user.level,
+            plan: user.plan,
+            addressTier: user.addressTier || 'basic',
+            addressMode: user.addressMode || user.addressTier || 'basic',
+            hasSocialBoltOn: Boolean(user.hasSocialBoltOn)
+        };
+
+        const targetLevelKey = newLevel || user.level || 'free';
+        const mapped = LEVEL_PLAN_MAPPING[targetLevelKey];
         if (!mapped) {
             return res.status(400).json({ success: false, message: 'Invalid level selection. Admin tier cannot be assigned.' });
         }
 
-        const before = { level: user.level, plan: user.plan };
-
         user.level = mapped.level;
         user.plan = mapped.plan;
+
+        const targetAddrMode = addressMode || addressTier;
+        if (targetAddrMode === 'basic' || targetAddrMode === 'premium') {
+            user.addressTier = targetAddrMode;
+            user.addressMode = targetAddrMode;
+        } else if (newLevel && newLevel !== before.level) {
+            user.addressTier = mapped.addressTier || 'basic';
+            user.addressMode = mapped.addressTier || 'basic';
+        }
+
+        if (typeof hasSocialBoltOn === 'boolean') {
+            user.hasSocialBoltOn = hasSocialBoltOn;
+        } else if (newLevel && newLevel !== before.level) {
+            user.hasSocialBoltOn = Boolean(mapped.hasSocialBoltOn);
+        }
+
+        if (typeof walletBalance === 'number' && !isNaN(walletBalance) && walletBalance >= 0) {
+            user.walletBalance = walletBalance;
+        }
+        if (typeof osgbBalance === 'number' && !isNaN(osgbBalance) && osgbBalance >= 0) {
+            user.osgbBalance = osgbBalance;
+        }
+
         await user.save();
+        clearEntitlementCache(user._id);
+
+        const after = {
+            level: user.level,
+            plan: user.plan,
+            addressTier: user.addressTier,
+            addressMode: user.addressMode,
+            hasSocialBoltOn: user.hasSocialBoltOn
+        };
 
         await logAdminAction({
             adminId: req.user.id,
@@ -693,11 +879,18 @@ exports.changeUserLevel = async (req, res) => {
             action: 'user_level_change',
             targetId: user._id,
             targetType: 'User',
-            details: { before, after: { level: mapped.level, plan: mapped.plan } },
+            details: { before, after },
             ip: req.realIp
         });
 
-        res.json({ success: true, message: `User updated to ${TIER_CONSTANTS[mapped.level]?.label || mapped.level}` });
+        const tierCfg = getTierConfig(user.level);
+        const { accessModeLabel } = resolveUserEntitlements(user);
+
+        res.json({
+            success: true,
+            message: `User updated to ${tierCfg?.label || user.level} (${accessModeLabel})`,
+            data: toUserSummaryDTO(user)
+        });
     } catch (err) {
         res.status(400).json({ success: false, message: err.message });
     }
@@ -828,3 +1021,95 @@ exports.updateNotFoundItem = async (req, res) => {
         res.status(400).json({ success: false, message: err.message });
     }
 };
+
+/**
+ * 15. POST /api/admin/users/:id/credit-packs
+ * Grants a FIFO credit pack (osm, paf, google_place, deep_data) or updates freeDeepDataRemaining
+ */
+exports.grantCreditPack = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ success: false, message: 'Invalid user ID' });
+
+        const user = await User.findById(id);
+        if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+
+        const { bucket, credits, validityMonths, freeDeepDataRemaining } = req.body || {};
+        const { CREDIT_PACK_CONFIG } = require('../services/limiter/tierConstants');
+
+        let actionSummary = '';
+
+        if (typeof freeDeepDataRemaining === 'number' && freeDeepDataRemaining >= 0) {
+            user.freeDeepDataRemaining = Math.floor(freeDeepDataRemaining);
+            actionSummary = `Set one-off Deep Data trial lookups to ${user.freeDeepDataRemaining}`;
+        }
+
+        if (bucket && ['osm', 'paf', 'google_place', 'deep_data'].includes(bucket)) {
+            const qty = Math.max(1, Math.floor(Number(credits || 0)));
+            const cfg = CREDIT_PACK_CONFIG[bucket] || { validityMonths: 6 };
+            const months = Number(validityMonths) > 0 ? Number(validityMonths) : (cfg.validityMonths || 6);
+            const now = new Date();
+            const expiresAt = new Date(now);
+            expiresAt.setUTCMonth(expiresAt.getUTCMonth() + months);
+
+            let rate = cfg.ratePerCreditGbp || 0;
+            if (Array.isArray(cfg.tiers)) {
+                const matchedTier = cfg.tiers.find((t) => qty >= t.min && qty <= t.max) || cfg.tiers[0];
+                rate = matchedTier.rate;
+            }
+
+            const packId = `pack_${bucket.slice(0, 3)}_${crypto.randomBytes(4).toString('hex')}`;
+            user.creditPacks = user.creditPacks || [];
+            user.creditPacks.push({
+                packId,
+                bucket,
+                initialCredits: qty,
+                remainingCredits: qty,
+                ratePerCreditGbp: rate,
+                amountPaidGbp: Number((qty * rate).toFixed(2)),
+                purchasedAt: now,
+                expiresAt,
+                source: 'admin_grant'
+            });
+
+            if (bucket === 'paf') {
+                user.addressMode = 'premium';
+                user.addressTier = 'premium';
+            }
+            if (bucket === 'deep_data') {
+                user.hasSocialBoltOn = true;
+            }
+
+            actionSummary = `Granted ${qty.toLocaleString('en-GB')} ${cfg.label || bucket} credits (expires ${expiresAt.toISOString().slice(0, 10)})`;
+        }
+
+        if (!actionSummary) {
+            return res.status(400).json({
+                success: false,
+                message: 'Provide a valid credit bucket (osm, paf, google_place, deep_data) and credits amount, or freeDeepDataRemaining.'
+            });
+        }
+
+        await user.save();
+        await clearEntitlementCache(user._id);
+
+        await logAdminAction({
+            adminId: req.user.id,
+            adminEmail: req.user.username || 'admin',
+            action: 'user_grant_credits',
+            targetId: user._id,
+            targetType: 'User',
+            details: { bucket, credits, freeDeepDataRemaining, summary: actionSummary },
+            ip: req.realIp
+        });
+
+        res.json({
+            success: true,
+            message: actionSummary,
+            data: toUserSummaryDTO(user)
+        });
+    } catch (err) {
+        res.status(400).json({ success: false, message: err.message });
+    }
+};
+

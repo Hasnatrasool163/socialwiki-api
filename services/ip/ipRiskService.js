@@ -203,7 +203,9 @@ async function evaluateAuthRisk(rawIp) {
 async function evaluateSearchRisk(user, rawIp) {
     const verdict = await checkIpRisk(rawIp);
     const plan = user?.plan || 'free';
-    const isPaidOrAdmin = user?.role === 'admin' || ['level1', 'level2', 'level2_high', 'paid'].includes(plan);
+    const level = user?.level || 'free';
+    const PAID_TIERS = ['level1', 'level2', 'level2_high', 'level3', 'level4', 'level5', 'level6', 'business', 'paid', 'admin'];
+    const isPaidOrAdmin = user?.role === 'admin' || PAID_TIERS.includes(plan) || PAID_TIERS.includes(level);
 
     if (isPaidOrAdmin) {
         // Paid accounts stay allowed, signal logged to search_events

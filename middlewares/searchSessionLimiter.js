@@ -10,26 +10,22 @@
 
 const User = require('../models/User');
 const {
-    freeBasicDailyLimiter,
-    freeAdvancedDailyLimiter,
-    level1DailyLimiter,
-    level1WeeklyLimiter,
-    level2DailyLimiter,
-    level2MonthlyLimiter,
-    level2HighDailyLimiter,
-    level2HighMonthlyLimiter,
-    paidDailyLimiter,
+    consumeUserQuotaAtomic,
+    consumeCreditBucketAtomic,
+    consumeFreeDeepDataTrialAtomic,
+    hasDeepDataSessionConsumed,
+    markDeepDataSessionConsumed,
+    recordGooglePlacesPlatformUsage,
     evaluateSession,
     isKillSwitchActive,
     logSearchAsync
 } = require('../services/limiter/rateLimiterService');
+const { getEntitlements } = require('../services/limiter/tierConstants');
 const { getRealVisitorIp, evaluateSearchRisk } = require('../services/ip/ipRiskService');
 
-const ONE_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
-const EIGHT_WEEKS_MS = 8 * ONE_WEEK_MS;
-
 const getDatasetFromPath = (path) => {
-    if (path.includes('/rm-address')) return 'rm';
+    if (path.includes('/api/rm/business')) return 'rm_business';
+    if (path.includes('/rm-address') || path.includes('/api/rm')) return 'rm';
     if (path.includes('/prop-price')) return 'prop';
     if (path.includes('/company')) return 'company';
     if (path.includes('/screenshot')) return 'screenshot';
@@ -44,15 +40,33 @@ const searchSessionLimiter = async (req, res, next) => {
         // 1. Admin bypasses all quotas
         if (req.user?.role === 'admin') return next();
 
-        const user = await User.findById(req.user.id);
+        let user = await User.findById(req.user.id);
         if (!user) return res.status(401).json({ success: false, message: 'User not found' });
 
-        // 2. Pending account check
-        if (user.plan === 'pending') {
+        let entitlements = getEntitlements(user);
+
+        // 2. Account status / verification checks
+        if (entitlements.status === 'suspended' || entitlements.status === 'rejected' || user.isBlocked) {
+            return res.status(403).json({
+                success: false,
+                suspended: true,
+                message: 'Your account is currently suspended. Please contact support.'
+            });
+        }
+
+        if (!entitlements.emailVerified) {
+            return res.status(403).json({
+                success: false,
+                unverified: true,
+                message: 'Please verify your email address to run searches.'
+            });
+        }
+
+        if (entitlements.status === 'pending' || user.plan === 'pending' || !user.isApproved) {
             return res.status(403).json({
                 success: false,
                 pending: true,
-                message: 'Your account is pending approval. We will be in touch soon.'
+                message: 'Your account is pending administrator approval.'
             });
         }
 
@@ -66,39 +80,20 @@ const searchSessionLimiter = async (req, res, next) => {
             });
         }
 
-        const now = Date.now();
-        const trialStart = new Date(user.trialStartedAt || user.createdAt || now).getTime();
         const plan = user.plan || 'free';
-        const isBasicDataset = dataset === 'rm';
+        const level = user.level || 'free';
+        const isBasicOrChDataset = dataset === 'rm' || dataset === 'rm_business' || dataset === 'company';
 
-        // 4. Tier entitlement checks
-        if (plan === 'free' || plan === 'trial') {
-            // Free basic (RM addresses) valid for 8 weeks
-            if (isBasicDataset && (now - trialStart > EIGHT_WEEKS_MS)) {
-                return res.status(403).json({
-                    success: false,
-                    reactivationRequired: true,
-                    message: 'Your 8-week free trial has concluded. Please reactivate your account to continue basic searches.'
-                });
-            }
-
-            // Free advanced (multi-DB) valid for 1 week
-            if (!isBasicDataset && (now - trialStart > ONE_WEEK_MS)) {
-                return res.status(403).json({
-                    success: false,
-                    upgradeRequired: true,
-                    message: 'Your 1-week preview for advanced multi-database searches has ended. Please upgrade to Level 2 to search companies, social footprints, and businesses.'
-                });
-            }
-        } else if (plan === 'level1') {
-            // Level 1: Royal Mail address lookups only
-            if (!isBasicDataset) {
-                return res.status(403).json({
-                    success: false,
-                    upgradeRequired: true,
-                    message: 'Level 1 plans cover Royal Mail address lookup only. Please upgrade to Level 2 for multi-database search access.'
-                });
-            }
+        // 4. Dataset entitlement check via getEntitlements(user)
+        // The 5 Deep Data tabs unlock when deepData credits > 0 OR freeDeepDataRemaining > 0 (5 one-off trial lookups)
+        if (!isBasicOrChDataset && !entitlements.effectiveSocialAccess) {
+            return res.status(403).json({
+                success: false,
+                upgradeRequired: true,
+                lockedTab: dataset,
+                freeDeepDataRemaining: entitlements.freeDeepDataRemaining,
+                message: 'You have used your 5 one-off Deep Data trial lookups. Buy a Deep Data & Compliance Pack (200 credits for £20) to unlock Property Prices, Websites, Screenshots, Social Scrapes, and Businesses.'
+            });
         }
 
         // 5. IP Risk & Threat Intelligence check
@@ -113,69 +108,122 @@ const searchSessionLimiter = async (req, res, next) => {
         }
         req.ipRisk = riskEval.verdict;
 
-        // 6. Lookup session evaluation (sameSession prefix match within 30s)
-        const rawQuery = (req.query.q || req.query.term || req.query.postcode || req.query.query || '').trim();
+        // 6. Lookup session evaluation (sameSession prefix match within 30s -> 1 search = 1 search)
+        const rawQuery = (req.query.q || req.query.term || req.query.postcode || req.query.query || req.body?.postcode || '').trim();
         const { isNewSession, sessionId } = await evaluateSession(user._id.toString(), rawQuery);
 
         req.searchSessionId = sessionId;
 
-        let remainingSearches = null;
+        let remainingSearches = entitlements.quotas.day.remaining;
         let resetSeconds = null;
+        let updatedQuotas = entitlements.quotas;
+        let deductionSource = 'session_dedup';
+        let packIdUsed = null;
 
-        // 6. Quota consumption (only if this query starts a new session)
-        if (isNewSession) {
-            const userKey = user._id.toString();
-
-            try {
-                if (plan === 'free' || plan === 'trial') {
-                    if (isBasicDataset) {
-                        const r = await freeBasicDailyLimiter.consume(userKey, 1);
-                        remainingSearches = r.remainingPoints;
-                        resetSeconds = Math.ceil(r.msBeforeNext / 1000);
-                    } else {
-                        const r = await freeAdvancedDailyLimiter.consume(userKey, 1);
-                        remainingSearches = r.remainingPoints;
-                        resetSeconds = Math.ceil(r.msBeforeNext / 1000);
+        // 7A. Deep Data & Compliance Tabs (prop, website, screenshot, social, business)
+        // Session-scoped: 1 Deep Data credit (or 1 one-off trial lookup) unlocks all 5 Deep Data tabs for that query session
+        if (!isBasicOrChDataset) {
+            const alreadyPaidSession = await hasDeepDataSessionConsumed(sessionId);
+            if (!alreadyPaidSession) {
+                if (entitlements.creditBuckets.deepData.remaining > 0) {
+                    const ddRes = await consumeCreditBucketAtomic(user, 'deep_data');
+                    if (ddRes.deducted) {
+                        user = ddRes.updatedUser;
+                        entitlements = getEntitlements(user);
+                        deductionSource = 'deep_data_credit';
+                        packIdUsed = ddRes.packId;
+                        await markDeepDataSessionConsumed(sessionId);
                     }
-                } else if (plan === 'level1') {
-                    const [rDay, rWeek] = await Promise.all([
-                        level1DailyLimiter.consume(userKey, 1),
-                        level1WeeklyLimiter.consume(userKey, 1)
-                    ]);
-                    remainingSearches = Math.min(rDay.remainingPoints, rWeek.remainingPoints);
-                    resetSeconds = Math.ceil(rDay.msBeforeNext / 1000);
-                } else if (plan === 'level2') {
-                    const [rDay, rMonth] = await Promise.all([
-                        level2DailyLimiter.consume(userKey, 1),
-                        level2MonthlyLimiter.consume(userKey, 1)
-                    ]);
-                    remainingSearches = Math.min(rDay.remainingPoints, rMonth.remainingPoints);
-                    resetSeconds = Math.ceil(rDay.msBeforeNext / 1000);
-                } else if (plan === 'level2_high') {
-                    const [rDay, rMonth] = await Promise.all([
-                        level2HighDailyLimiter.consume(userKey, 1),
-                        level2HighMonthlyLimiter.consume(userKey, 1)
-                    ]);
-                    remainingSearches = Math.min(rDay.remainingPoints, rMonth.remainingPoints);
-                    resetSeconds = Math.ceil(rDay.msBeforeNext / 1000);
-                } else if (plan === 'paid') {
-                    const r = await paidDailyLimiter.consume(userKey, 1);
-                    remainingSearches = r.remainingPoints;
-                    resetSeconds = Math.ceil(r.msBeforeNext / 1000);
+                } else if (!user.hasSocialBoltOn && entitlements.freeDeepDataRemaining > 0) {
+                    const trialRes = await consumeFreeDeepDataTrialAtomic(user);
+                    if (trialRes.deducted) {
+                        user = trialRes.updatedUser;
+                        entitlements = getEntitlements(user);
+                        deductionSource = 'free_deep_trial';
+                        await markDeepDataSessionConsumed(sessionId);
+                    } else {
+                        return res.status(403).json({
+                            success: false,
+                            upgradeRequired: true,
+                            lockedTab: dataset,
+                            freeDeepDataRemaining: 0,
+                            message: 'You have used your 5 one-off Deep Data trial lookups. Buy a Deep Data & Compliance Pack (200 credits for £20) to unlock Property Prices, Websites, Screenshots, Social Scrapes, and Businesses.'
+                        });
+                    }
+                } else if (isNewSession) {
+                    // Legacy hasSocialBoltOn fallback
+                    const consumed = await consumeUserQuotaAtomic(user);
+                    remainingSearches = consumed.remainingSearches;
+                    resetSeconds = consumed.resetSeconds;
+                    updatedQuotas = consumed.quotas;
+                    deductionSource = 'sandbox_quota';
+                    await markDeepDataSessionConsumed(sessionId);
                 }
-            } catch (rlRejected) {
-                const retryAfter = Math.ceil((rlRejected.msBeforeNext || 86400000) / 1000);
-                res.setHeader('Retry-After', String(retryAfter));
-                return res.status(429).json({
-                    success: false,
-                    message: `Search quota limit reached for your plan (${plan}). Quota resets in ${Math.round(retryAfter / 60)} minutes.`,
-                    plan,
-                    retryAfter
-                });
+            }
+        } else if (isNewSession) {
+            // 7B. Core Address & Business Tabs (rm, rm_business, company)
+            const requestedSource = String(
+                req.query.source || req.body?.source || entitlements.preferredSearchSource || 'osm'
+            ).toLowerCase();
+
+            let creditConsumed = false;
+
+            if (requestedSource === 'paf' && entitlements.creditBuckets.paf.remaining > 0) {
+                const pafRes = await consumeCreditBucketAtomic(user, 'paf');
+                if (pafRes.deducted) {
+                    user = pafRes.updatedUser;
+                    entitlements = getEntitlements(user);
+                    creditConsumed = true;
+                    deductionSource = 'paf_credit';
+                    packIdUsed = pafRes.packId;
+                }
+            } else if (requestedSource === 'google_place' && entitlements.creditBuckets.googlePlace.remaining > 0) {
+                const gpRes = await consumeCreditBucketAtomic(user, 'google_place');
+                if (gpRes.deducted) {
+                    user = gpRes.updatedUser;
+                    entitlements = getEntitlements(user);
+                    creditConsumed = true;
+                    deductionSource = 'google_place_credit';
+                    packIdUsed = gpRes.packId;
+                    await recordGooglePlacesPlatformUsage(1);
+                }
+            } else if (entitlements.creditBuckets.osm.remaining > 0) {
+                const osmRes = await consumeCreditBucketAtomic(user, 'osm');
+                if (osmRes.deducted) {
+                    user = osmRes.updatedUser;
+                    entitlements = getEntitlements(user);
+                    creditConsumed = true;
+                    deductionSource = 'osm_credit';
+                    packIdUsed = osmRes.packId;
+                }
+            }
+
+            // Fallback to Level 0 Community Sandbox quota (15/day, 105/wk, 450/mo on OSM Street & CH)
+            if (!creditConsumed) {
+                try {
+                    const consumed = await consumeUserQuotaAtomic(user);
+                    remainingSearches = consumed.remainingSearches;
+                    resetSeconds = consumed.resetSeconds;
+                    updatedQuotas = consumed.quotas;
+                    deductionSource = 'sandbox_quota';
+                } catch (rlRejected) {
+                    const retryAfter = rlRejected.retryAfter || 3600;
+                    res.setHeader('Retry-After', String(retryAfter));
+                    return res.status(429).json({
+                        success: false,
+                        quotaExceeded: true,
+                        windowHit: rlRejected.windowHit || 'daily',
+                        resetAt: rlRejected.resetAt || null,
+                        message: rlRejected.message || `Community Sandbox quota reached (${entitlements.quotas.day.limit}/day). Top up OSM Street or OS GB Premium credits for uncapped lookups.`,
+                        plan,
+                        level,
+                        retryAfter
+                    });
+                }
             }
         }
 
-        // 7. Attach headers & searchUsage metadata
+        // 8. Attach headers & searchUsage metadata
         if (remainingSearches !== null) {
             res.setHeader('X-Search-Remaining', String(remainingSearches));
             if (resetSeconds) res.setHeader('X-Search-Reset', String(resetSeconds));
@@ -184,24 +232,55 @@ const searchSessionLimiter = async (req, res, next) => {
 
         req.searchUsage = {
             plan,
+            level,
+            addressMode: entitlements.addressMode,
+            addressTier: entitlements.addressTier,
+            preferredSearchSource: entitlements.preferredSearchSource,
+            hasSocialBoltOn: entitlements.hasSocialBoltOn,
+            freeDeepDataRemaining: entitlements.freeDeepDataRemaining,
+            freeDeepDataInitial: entitlements.freeDeepDataInitial,
+            socialPreviewActive: entitlements.socialPreviewActive,
             sessionDeduplicated: !isNewSession,
             sessionId,
-            remaining: remainingSearches
+            deductionSource,
+            packIdUsed,
+            remaining: remainingSearches,
+            used: updatedQuotas?.day?.used || 0,
+            quotas: updatedQuotas,
+            creditBuckets: entitlements.creditBuckets
         };
 
         // 8. Hook into response finish for async SearchEvent & UsageDaily logging
         const originalJson = res.json.bind(res);
         res.json = function (body) {
             try {
-                const results = body?.data || (Array.isArray(body) ? body : []);
-                const count = Array.isArray(results) ? results.length : (body?.count || (body?.success ? 1 : 0));
+                const results = Array.isArray(body?.data)
+                    ? body.data
+                    : (Array.isArray(body) ? body : null);
+                const isRmConfirmed = Boolean(
+                    body && (
+                        body.status === 'matched' ||
+                        body.status === 'street_confirmed' ||
+                        body.validated?.postcode ||
+                        body.address?.postcode
+                    )
+                );
+                const count = results
+                    ? results.length
+                    : (typeof body?.count === 'number'
+                        ? body.count
+                        : (isRmConfirmed || body?.success ? 1 : 0));
                 const found = count > 0;
 
                 const postcodes = [];
-                if (Array.isArray(results)) {
+                if (results) {
                     for (const item of results) {
-                        if (item.postcode) postcodes.push(item.postcode);
+                        if (item?.postcode) postcodes.push(item.postcode);
                     }
+                } else if (body?.address?.postcode) {
+                    postcodes.push(body.address.postcode);
+                } else if (body?.postcode) {
+                    postcodes.push(body.postcode);
                 }
 
                 logSearchAsync({

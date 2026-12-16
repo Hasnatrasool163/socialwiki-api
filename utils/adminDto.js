@@ -13,17 +13,31 @@
  * - ipRisk
  */
 
+const { getEntitlements } = require('../services/limiter/tierConstants');
+
 function toUserSummaryDTO(doc, extras = {}) {
     if (!doc) return null;
     const u = doc.toObject ? doc.toObject() : doc;
+    const ent = getEntitlements(u);
     return {
         _id: u._id,
         username: u.username,
-        email: u.email || null,
+        email: u.email || (u.username && u.username.includes('@') ? u.username : null),
         role: u.role,
+        status: ent.status,
         level: u.level,
         plan: u.plan,
-        isVerified: !!u.isVerified,
+        addressTier: ent.addressTier,
+        addressMode: ent.addressMode,
+        preferredSearchSource: ent.preferredSearchSource,
+        hasSocialBoltOn: ent.hasSocialBoltOn,
+        freeDeepDataRemaining: ent.freeDeepDataRemaining,
+        freeDeepDataInitial: ent.freeDeepDataInitial,
+        creditBuckets: ent.creditBuckets,
+        aiDirectoryInterest: ent.aiDirectoryInterest,
+        accessModeLabel: ent.accessModeLabel,
+        isVerified: ent.emailVerified,
+        emailVerified: ent.emailVerified,
         emailVerifiedAt: u.emailVerifiedAt || null,
         isApproved: !!u.isApproved,
         approvedAt: u.approvedAt || null,
@@ -32,25 +46,41 @@ function toUserSummaryDTO(doc, extras = {}) {
         blockedAt: u.blockedAt || null,
         blockedBy: u.blockedBy || null,
         blockReason: u.blockReason || null,
+        deletionRequestedAt: u.deletionRequestedAt || null,
+        walletBalance: ent.balances.walletBalance,
+        osgbBalance: ent.balances.osgbBalance,
         createdAt: u.createdAt,
         updatedAt: u.updatedAt,
         // Computed summaries
         lastActive: extras.lastActive || null,
-        searchesThisMonth: extras.searchesThisMonth || 0
+        searchesThisMonth: extras.searchesThisMonth || ent.quotas.month.used || 0
     };
 }
 
 function toUserDetailDTO(doc, extras = {}) {
     if (!doc) return null;
     const u = doc.toObject ? doc.toObject() : doc;
+    const ent = getEntitlements(u);
     return {
         _id: u._id,
         username: u.username,
-        email: u.email || null,
+        email: u.email || (u.username && u.username.includes('@') ? u.username : null),
         role: u.role,
+        status: ent.status,
         level: u.level,
         plan: u.plan,
-        isVerified: !!u.isVerified,
+        addressTier: ent.addressTier,
+        addressMode: ent.addressMode,
+        preferredSearchSource: ent.preferredSearchSource,
+        hasSocialBoltOn: ent.hasSocialBoltOn,
+        freeDeepDataRemaining: ent.freeDeepDataRemaining,
+        freeDeepDataInitial: ent.freeDeepDataInitial,
+        creditBuckets: ent.creditBuckets,
+        activeCreditPacks: ent.activeCreditPacks,
+        aiDirectoryInterest: ent.aiDirectoryInterest,
+        accessModeLabel: ent.accessModeLabel,
+        isVerified: ent.emailVerified,
+        emailVerified: ent.emailVerified,
         emailVerifiedAt: u.emailVerifiedAt || null,
         isApproved: !!u.isApproved,
         approvedAt: u.approvedAt || null,
@@ -59,6 +89,10 @@ function toUserDetailDTO(doc, extras = {}) {
         blockedAt: u.blockedAt || null,
         blockedBy: u.blockedBy || null,
         blockReason: u.blockReason || null,
+        deletionRequestedAt: u.deletionRequestedAt || null,
+        deletionReason: u.deletionReason || null,
+        quotas: ent.quotas,
+        balances: ent.balances,
         probationUntil: u.probationUntil || null,
         trialStartedAt: u.trialStartedAt || null,
         trialReactivatedAt: u.trialReactivatedAt || null,

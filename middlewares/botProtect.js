@@ -11,7 +11,7 @@
  */
 
 const WINDOW_MS  = parseInt(process.env.BOT_WINDOW_MS  || String(60 * 1000), 10); // 60 s
-const MAX_HITS   = parseInt(process.env.BOT_MAX_HITS   || '10', 10);              // 10 req
+const MAX_HITS   = parseInt(process.env.BOT_MAX_HITS   || '60', 10);              // 60 req/min burst ceiling
 const ADMIN_ROLE = 'admin';
 
 // Map<userId, number[]>  — timestamps of requests within the window

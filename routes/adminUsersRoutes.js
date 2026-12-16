@@ -19,8 +19,9 @@ router.get('/not-found', adminUsersController.getNotFoundQueue);
 router.get('/not-found/:id', adminUsersController.getNotFoundDetail);
 router.patch('/not-found/:id', adminUsersController.updateNotFoundItem);
 
-// 4. Accounts list
+// 4. Accounts list & direct admin creation
 router.get('/', adminUsersController.listUsers);
+router.post('/', adminUsersController.createUser);
 
 // 5. Account detail
 router.get('/:id', adminUsersController.getUserDetail);
@@ -31,6 +32,7 @@ router.post('/:id/reject', adminUsersController.rejectUser);
 router.post('/:id/block', adminUsersController.blockUser);
 router.post('/:id/unblock', adminUsersController.unblockUser);
 router.post('/:id/level', adminUsersController.changeUserLevel);
+router.post('/:id/credit-packs', adminUsersController.grantCreditPack);
 router.post('/:id/reset-password', adminUsersController.resetUserPassword);
 router.post('/:id/logout-sessions', adminUsersController.logoutAllSessions);
 
