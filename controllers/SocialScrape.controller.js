@@ -1,5 +1,7 @@
 // controllers/SocialScrapeController.js
+const fs = require('fs');
 const { SocialScrapeService, IMPORT_DIR, BLACKLIST_DIR, PHONE_DIR, phoneProgressStore } = require('../services/SocialScrape.service');
+const { isValidDomain } = require('../utils/helpers');
 const path = require('path');
 const SocialScrape = require('../models/SocialScrape');
 // const { importEventEmitter, blacklistEventEmitter, phoneEventEmitter } = require('../services/SocialScrape.service');
@@ -93,30 +95,14 @@ const processFiles = async (files) => {
         }
 
         // Mark overall import as complete when all files are done
-        const progress = SocialScrapeService.getImportProgress();
-        if (progress) {
-            progress.isComplete = true;
-            progress.currentFile = null;
-            socialScrapeLogger.info(`Completed processing all ${files.length} files`);
-            // importEventEmitter.emit('progress', { ...progress });
-        }
-
-        // Set import as not running
-        SocialScrapeService.setImportRunning(false);
+        SocialScrapeService.markImportComplete();
+        socialScrapeLogger.info(`Completed processing all ${files.length} files`);
 
     } catch (error) {
         socialScrapeLogger.error('Error in processFiles:', error);
 
         // Mark as complete with error
-        const progress = SocialScrapeService.getImportProgress();
-        if (progress) {
-            progress.isComplete = true;
-            progress.errors.push(`Process failed: ${error.message}`);
-            // importEventEmitter.emit('progress', { ...progress });
-        }
-
-        // Set import as not running
-        SocialScrapeService.setImportRunning(false);
+        SocialScrapeService.markImportComplete(`Process failed: ${error.message}`);
 
         throw error;
     }
@@ -604,6 +590,145 @@ const stopPhoneProcessing = async (req, res) => {
     }
 };
 
+const BLACKLIST_LINE_REGEX = /^(\d{2}\/\d{2}\/\d{4})[\s,]+\d{2}:\d{2}:\d{2}[\s,]+(https?:\/\/[^\s,]+)/i;
+
+function validateBlacklistContent(content) {
+    const lines = String(content || '').split(/\r?\n/).filter(l => l.trim());
+    const uniqueKeys = new Set();
+    const sampleDomains = [];
+    const sampleSeen = new Set();
+    let validLines = 0;
+    let invalidLines = 0;
+
+    for (const line of lines) {
+        const match = line.match(BLACKLIST_LINE_REGEX);
+        if (!match) {
+            invalidLines++;
+            continue;
+        }
+        const [, dateStr, rawUrl] = match;
+        const [day, month, year] = dateStr.split('/').map(Number);
+        const d = new Date(year, month - 1, day);
+        if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) {
+            invalidLines++;
+            continue;
+        }
+        let hostname;
+        try {
+            hostname = new URL(rawUrl).hostname.replace(/^www\./i, '').toLowerCase();
+        } catch {
+            invalidLines++;
+            continue;
+        }
+        if (!isValidDomain(hostname)) {
+            invalidLines++;
+            continue;
+        }
+        validLines++;
+        const dateKey = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        uniqueKeys.add(`${hostname}:${dateKey}`);
+        if (sampleDomains.length < 5 && !sampleSeen.has(hostname)) {
+            sampleSeen.add(hostname);
+            sampleDomains.push(hostname);
+        }
+    }
+
+    return {
+        totalLines: lines.length,
+        validLines,
+        uniqueEntries: uniqueKeys.size,
+        invalidLines,
+        sampleDomains
+    };
+}
+
+const listBlacklistFiles = async (req, res) => {
+    try {
+        await fs.promises.mkdir(BLACKLIST_DIR, { recursive: true });
+        const names = await SocialScrapeService.getBlacklistFiles();
+        const files = await Promise.all(
+            names.map(async (name) => {
+                const fullPath = path.join(BLACKLIST_DIR, name);
+                const stat = await fs.promises.stat(fullPath).catch(() => null);
+                return {
+                    name,
+                    size: stat ? stat.size : 0,
+                    modifiedAt: stat ? stat.mtime.toISOString() : null
+                };
+            })
+        );
+        files.sort((a, b) => (b.modifiedAt || '').localeCompare(a.modifiedAt || ''));
+        return res.json({ success: true, files });
+    } catch (error) {
+        socialScrapeLogger.error('Error listing blacklist files:', error);
+        return res.status(500).json({ success: false, error: 'Failed to list queued blacklist files' });
+    }
+};
+
+const uploadBlacklistFile = async (req, res) => {
+    const uploaded = req.file;
+    if (!uploaded) {
+        return res.status(400).json({ success: false, message: 'No blacklist file uploaded.' });
+    }
+
+    const filePath = uploaded.path;
+    try {
+        const buffer = await fs.promises.readFile(filePath);
+        // Reject binary files (null bytes)
+        if (buffer.includes(0)) {
+            await fs.promises.unlink(filePath).catch(() => {});
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid file: binary content detected. Please upload a plain UTF-8 .txt or .csv file.'
+            });
+        }
+
+        const validation = validateBlacklistContent(buffer.toString('utf8'));
+        if (validation.validLines === 0) {
+            await fs.promises.unlink(filePath).catch(() => {});
+            return res.status(400).json({
+                success: false,
+                message: 'Format validation failed: 0 valid blacklist rows found. Expected lines like: "04/10/2026 12:55:09\thttp://example.co.uk/ [L] URL:Blacklist (0)"',
+                validation
+            });
+        }
+
+        await fs.promises.chmod(filePath, 0o644).catch(() => {});
+
+        return res.json({
+            success: true,
+            message: `Uploaded & validated ${uploaded.filename} (${validation.uniqueEntries.toLocaleString()} unique domain+date entries).`,
+            file: {
+                name: uploaded.filename,
+                originalName: uploaded.originalname,
+                size: uploaded.size
+            },
+            validation
+        });
+    } catch (error) {
+        await fs.promises.unlink(filePath).catch(() => {});
+        socialScrapeLogger.error('Error validating uploaded blacklist file:', error);
+        return res.status(500).json({ success: false, message: error.message || 'Failed to validate uploaded file' });
+    }
+};
+
+const deleteBlacklistFile = async (req, res) => {
+    try {
+        const safeName = path.basename(String(req.params.filename || '').trim());
+        if (!safeName || (!safeName.endsWith('.txt') && !safeName.endsWith('.csv'))) {
+            return res.status(400).json({ success: false, message: 'Invalid filename.' });
+        }
+        const target = path.join(BLACKLIST_DIR, safeName);
+        await fs.promises.unlink(target);
+        return res.json({ success: true, message: `Removed ${safeName}` });
+    } catch (error) {
+        if (error.code === 'ENOENT') {
+            return res.status(404).json({ success: false, message: 'File not found.' });
+        }
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
 const SocialScrapeController = {
     startImport,
     getStats,
@@ -613,6 +738,9 @@ const SocialScrapeController = {
     getPaginatedSocialScrapes,
     getBlacklistedCount,
     updateBlacklist,
+    listBlacklistFiles,
+    uploadBlacklistFile,
+    deleteBlacklistFile,
     getProgress,
     updatePhoneNumber,
     stopPhoneProcessing,

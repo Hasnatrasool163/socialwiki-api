@@ -21,7 +21,11 @@ const companyHouseSchema = new mongoose.Schema({
     County: String
   },
   CompanyStatus: String,
-  IncorporationDate: String // Stored as string in d/m/Y format to match PHP implementation
+  IncorporationDate: String, // Stored as string in d/m/Y format to match PHP implementation
+  companies_at_postcode: {
+    type: Number,
+    default: 1
+  }
 }, { 
   timestamps: true, 
   collection: 'company_house', 
@@ -40,6 +44,9 @@ companyHouseSchema.index({ CompanyStatus: 1 }, { background: true });
 // Index on PostCode for location-based queries
 companyHouseSchema.index({ 'RegAddress.PostCode': 1 }, { background: true });
 
+// Index on companies_at_postcode for density queries
+companyHouseSchema.index({ companies_at_postcode: -1 }, { background: true });
+
 // Index on timestamps for tracking
 companyHouseSchema.index({ createdAt: -1 }, { background: true });
 
@@ -48,6 +55,13 @@ companyHouseSchema.index({
   CompanyName: 1, 
   'RegAddress.PostCode': 1 
 }, { background: true });
+
+// Compound index for fast town + active status + company name lookups
+companyHouseSchema.index({
+  'RegAddress.PostTown': 1,
+  CompanyStatus: 1,
+  CompanyName: 1
+}, { background: true, name: 'idx_ch_town_status_name' });
 
 // Error handling for duplicate key errors
 companyHouseSchema.post('save', function (error, doc, next) {

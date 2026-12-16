@@ -231,6 +231,132 @@ const translateText = async (req, res) => {
     }
 };
 
+// ============================================================================
+// OpenAI Text-Only NSFW / Adult Classification Pipeline Controllers
+// ============================================================================
+
+const getOpenAiStats = async (req, res) => {
+    try {
+        const stats = await AdultKeywordsService.getOpenAiStats();
+        return res.json({ success: true, stats });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const resetOpenAiResults = async (req, res) => {
+    try {
+        const resetPrompt = Boolean(req.body?.resetPrompt);
+        const result = await AdultKeywordsService.resetOpenAiResults({ resetPrompt });
+        return res.json({ success: true, ...result });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const importOpenAiCsv = async (req, res) => {
+    try {
+        const { rows } = req.body || {};
+        if (!Array.isArray(rows) || !rows.length) {
+            return res.status(400).json({ success: false, message: 'rows array is required' });
+        }
+        const result = await AdultKeywordsService.importOpenAiCsv({ rows });
+        return res.json(result);
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const importOpenAiResults = async (req, res) => {
+    try {
+        const { results, usage } = req.body || {};
+        if (!Array.isArray(results) || !results.length) {
+            return res.status(400).json({ success: false, message: 'results array is required' });
+        }
+        const result = await AdultKeywordsService.importOpenAiResults({ results, usage });
+        return res.json(result);
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const previewOpenAiBatch = async (req, res) => {
+    try {
+        const batchSize = Math.min(2000, Math.max(1, Number(req.query.batchSize || req.body?.batchSize) || 100));
+        const customPrompt = String(req.query.customPrompt || req.body?.customPrompt || '');
+        const preview = await AdultKeywordsService.previewOpenAiBatch({ batchSize, customPrompt });
+        return res.json({ success: true, preview });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const saveOpenAiPrompt = async (req, res) => {
+    try {
+        const { systemPrompt = '', resetToDefault = false } = req.body || {};
+        const result = await AdultKeywordsService.saveOpenAiPrompt({
+            systemPrompt,
+            resetToDefault: Boolean(resetToDefault)
+        });
+        return res.json(result);
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const processOpenAiBatch = async (req, res) => {
+    try {
+        const batchSize = Math.min(2000, Math.max(1, Number(req.body?.batchSize) || 100));
+        const customPrompt = String(req.body?.customPrompt || '');
+        const result = await AdultKeywordsService.processOpenAiBatch({ batchSize, customPrompt });
+        return res.json(result);
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const getOpenAiResults = async (req, res) => {
+    try {
+        const { page = 1, limit = 50, filter = 'all_checked', search = '' } = req.query;
+        const data = await AdultKeywordsService.getOpenAiResults({
+            page: Number(page),
+            limit: Number(limit),
+            filter,
+            search
+        });
+        return res.json({ success: true, data });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const applyOpenAiVerdicts = async (req, res) => {
+    try {
+        const { action, recordIds } = req.body || {};
+        const result = await AdultKeywordsService.applyOpenAiVerdicts({ action, recordIds });
+        return res.json(result);
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const exportOpenAiData = async (req, res) => {
+    try {
+        const { filter = 'all_checked', format = 'csv', limit = 50000 } = req.query;
+        const parsedLimit = Math.max(1, Math.min(250000, Number(limit) || 50000));
+        const { content, filename, contentType } = await AdultKeywordsService.exportOpenAiData({
+            filter,
+            format,
+            limit: parsedLimit
+        });
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        return res.send(content);
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
 module.exports = {
     AdultKeywordsController: {
         startMatching,
@@ -242,6 +368,16 @@ module.exports = {
         bulkProcessReferences,
         getMemoryStatus,
         getCompletedFilesStats,
-        translateText
+        translateText,
+        getOpenAiStats,
+        resetOpenAiResults,
+        importOpenAiCsv,
+        importOpenAiResults,
+        previewOpenAiBatch,
+        saveOpenAiPrompt,
+        processOpenAiBatch,
+        getOpenAiResults,
+        applyOpenAiVerdicts,
+        exportOpenAiData
     }
-}; 
+};

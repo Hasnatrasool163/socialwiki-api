@@ -44,7 +44,7 @@ const CONFIG = {
         return process.env.TILE_URL || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
     },
     userAgent: process.env.GEOCODER_USER_AGENT || 'SocialWiki-AddressConfirmation/1.0 (admin@socialwiki.co.uk; https://socialwiki.co.uk)',
-    timeoutMs: 3000,
+    timeoutMs: 8000,
     maxDistanceMeters: 1500, // 1.5 km proximity threshold around full postcode centroid
     sectorMaxDistanceMeters: 3500, // 3.5 km proximity threshold around postcode sector centroid
     disclaimer: 'Map locations come from OpenStreetMap contributors and are indicative only.'

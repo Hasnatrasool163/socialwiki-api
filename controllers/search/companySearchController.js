@@ -1,15 +1,10 @@
 /**
  * companySearchController.js
- * Dedicated controller for Companies House search (ch_data: 5.6M+ docs).
+ * Dedicated controller for Companies House search (company_house: 5.7M+ docs).
  */
 
 const mongoose = require('mongoose');
-const ChData = mongoose.models.ChData ||
-    mongoose.model('ChData', new mongoose.Schema({}, {
-        strict: false,
-        collection: 'ch_data',
-        versionKey: false,
-    }));
+const CompanyHouse = require('../../models/CompanyHouse');
 
 const {
     SEARCH_LIMIT,
@@ -28,15 +23,21 @@ function formatCompany(d) {
     const pc = d['RegAddress.PostCode'] || d.RegAddress?.PostCode || d.PostCode || '';
 
     const parts = [line1, line2, town, pc].filter(Boolean);
+    const countAtPc = typeof d.companies_at_postcode === 'number' ? d.companies_at_postcode : null;
 
     return {
         name: d.CompanyName,
         number: d.CompanyNumber,
         address: parts.length > 0 ? parts.join(', ') : null,
+        postcode: pc || null,
         status: d.CompanyStatus,
         incorporated: d.IncorporationDate,
+        companiesAtPostcode: countAtPc,
+        companies_at_postcode: countAtPc,
     };
 }
+
+const COMPANY_NUMBER_REGEX = /^(?:[A-Z]{2})?\d{5,8}$/i;
 
 const searchCompany = async (req, res) => {
     try {
@@ -71,6 +72,29 @@ const searchCompany = async (req, res) => {
                 }
             }
         } else {
+            // Fast O(1) lookup via CompanyNumber_1 unique index when query matches a UK company number
+            if (!cursor && COMPANY_NUMBER_REGEX.test(term)) {
+                const upperNum = term.toUpperCase();
+                const paddedNum = /^\d+$/.test(upperNum) ? upperNum.padStart(8, '0') : upperNum;
+                const numCandidates = [...new Set([upperNum, paddedNum])];
+                const numRows = await CompanyHouse
+                    .find({ CompanyNumber: { $in: numCandidates } })
+                    .limit(lim)
+                    .maxTimeMS(MAX_TIME_MS)
+                    .lean();
+
+                if (numRows.length > 0) {
+                    return res.json({
+                        success: true,
+                        db: 'company_house',
+                        count: numRows.length,
+                        data: numRows.map(formatCompany),
+                        cursor: null,
+                        usage: usageBlock(req),
+                    });
+                }
+            }
+
             // Check if text search is ready
             try {
                 const textQuery = { $text: { $search: term } };
@@ -81,7 +105,7 @@ const searchCompany = async (req, res) => {
                     }
                 }
 
-                const cursorRows = await ChData
+                const cursorRows = await CompanyHouse
                     .find(textQuery, { score: { $meta: 'textScore' } })
                     .sort({ score: { $meta: 'textScore' }, _id: 1 })
                     .limit(lim + 1)
@@ -95,19 +119,19 @@ const searchCompany = async (req, res) => {
 
                 return res.json({
                     success: true,
-                    db: 'ch_data',
+                    db: 'company_house',
                     count: data.length,
                     data: data.map(formatCompany),
                     cursor: nextCursor,
                     usage: usageBlock(req),
                 });
             } catch (textErr) {
-                // Text index fallback: prefix match with anchored regex if text index is not yet built
-                const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                // Text index fallback: prefix match with uppercase B-Tree range
+                const upperTerm = term.toUpperCase();
                 query = {
                     $or: [
-                        { CompanyName: { $regex: `^${escaped}`, $options: 'i' } },
-                        { CompanyNumber: term.trim() }
+                        { CompanyName: { $gte: upperTerm, $lt: `${upperTerm}\uffff` } },
+                        { CompanyNumber: upperTerm }
                     ]
                 };
                 if (cursor) {
@@ -120,7 +144,7 @@ const searchCompany = async (req, res) => {
             }
         }
 
-        const cursorRows = await ChData
+        const cursorRows = await CompanyHouse
             .find(query)
             .sort(sortStage)
             .limit(lim + 1)
@@ -134,7 +158,7 @@ const searchCompany = async (req, res) => {
 
         return res.json({
             success: true,
-            db: 'ch_data',
+            db: 'company_house',
             count: data.length,
             data: data.map(formatCompany),
             cursor: nextCursor,

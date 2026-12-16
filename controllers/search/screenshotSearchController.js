@@ -53,7 +53,22 @@ const searchScreenshot = async (req, res) => {
         const variants = [...new Set(candidates)];
 
         // 1. First attempt instant index point lookup with variants (exclude blacklisted)
+        // Enforce user account Content Maturity filter: 'safe_only' | 'safe_mature' (default) | 'all'
+        const maturityFilter = req.user?.contentMaturityFilter || 'safe_mature';
+        const maturityConditions = [];
+        if (maturityFilter === 'safe_only') {
+            maturityConditions.push({ is_adult_content: { $ne: true } }, { is_mature: { $ne: true } });
+        } else if (maturityFilter === 'safe_mature') {
+            maturityConditions.push({ is_adult_content: { $ne: true } });
+        }
+
         let query = { url: { $in: variants }, is_blacklisted: { $ne: true } };
+        if (maturityFilter === 'safe_only') {
+            query.is_adult_content = { $ne: true };
+            query.is_mature = { $ne: true };
+        } else if (maturityFilter === 'safe_mature') {
+            query.is_adult_content = { $ne: true };
+        }
 
         if (cursor) {
             const cursorId = typeof decodeCursorToken(cursor) === 'object' ? decodeCursorToken(cursor)?._id : decodeCursorToken(cursor);
@@ -80,8 +95,14 @@ const searchScreenshot = async (req, res) => {
                 { url: { $gte: cleanLower, $lt: `${cleanLower}\uffff` } },
             ];
 
+            const andConditions = [
+                { $or: prefixConditions },
+                { is_blacklisted: { $ne: true } },
+                ...maturityConditions
+            ];
+
             cursorRows = await ScreenshotUrl
-                .find({ $and: [{ $or: prefixConditions }, { is_blacklisted: { $ne: true } }] }, { url: 1, image: 1, _id: 1 })
+                .find({ $and: andConditions }, { url: 1, image: 1, _id: 1 })
                 .sort({ url: 1, image: 1 })
                 .limit(lim + 1)
                 .maxTimeMS(MAX_TIME_MS)

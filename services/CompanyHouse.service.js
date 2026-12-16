@@ -97,8 +97,32 @@ const cleanText = (text) => {
     return text.toString().trim();
 };
 
+// Pre-count registered companies per postcode from CSV file (Pass 1)
+const countPostcodesInFile = async (filePath) => {
+    companyHouseLogger.info(`Pass 1: Pre-counting registered companies per postcode from ${path.basename(filePath)}...`);
+    const postcodeCounts = new Map();
+    const parser = fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 })
+        .pipe(parse({
+            columns: false,
+            skip_empty_lines: true,
+            trim: true,
+            from_line: 2,
+            relax_column_count: true
+        }));
+
+    for await (const record of parser) {
+        const rawPc = record[9] || (record.PostCode ? record.PostCode : '');
+        const pc = cleanText(rawPc).toUpperCase();
+        if (pc) {
+            postcodeCounts.set(pc, (postcodeCounts.get(pc) || 0) + 1);
+        }
+    }
+    companyHouseLogger.info(`Pass 1 complete: Found ${postcodeCounts.size.toLocaleString()} unique postcodes.`);
+    return postcodeCounts;
+};
+
 // Process a single CSV record into CompanyHouse format
-const processRecord = (record, index) => {
+const processRecord = (record, index, postcodeCounts = null) => {
     try {
         
         const companyName = cleanText(record[0] || record.CompanyName);
@@ -110,6 +134,9 @@ const processRecord = (record, index) => {
             return null;
         }
 
+        const rawPostcode = cleanText(record[9] || record.PostCode).toUpperCase();
+        const companiesAtPostcode = (postcodeCounts && rawPostcode) ? (postcodeCounts.get(rawPostcode) || 1) : 1;
+
         const processedRecord = {
             CompanyName: companyName,
             CompanyNumber: companyNumber,
@@ -118,10 +145,11 @@ const processRecord = (record, index) => {
                 AddressLine2: cleanText(record[5] || record.AddressLine2),
                 PostTown: cleanText(record[6] || record.PostTown),
                 County: cleanText(record[7] || record.County),
-                PostCode: cleanText(record[9] || record.PostCode)
+                PostCode: rawPostcode
             },
             CompanyStatus: cleanText(record[11] || record.CompanyStatus),
-            IncorporationDate: parseDate(record[14] || record.IncorporationDate)
+            IncorporationDate: parseDate(record[14] || record.IncorporationDate),
+            companies_at_postcode: companiesAtPostcode
         };
 
         return processedRecord;
@@ -152,7 +180,10 @@ const processFile = async (filePath) => {
         const previousCount = await CompanyHouse.countDocuments();
         companyHouseLogger.info(`Baseline check: Live collection currently has ${previousCount} documents.`);
 
-        // 2. SETUP TEMPORARY COLLECTION & INDEXES
+        // 2. PASS 1: PRE-COMPUTE POSTCODE COUNTS
+        const postcodeCounts = await countPostcodesInFile(filePath);
+
+        // 3. SETUP TEMPORARY COLLECTION & INDEXES
 	delete mongoose.models['CompanyHouseTmp'];
 	const TempCompanyHouse = mongoose.model('CompanyHouseTmp', CompanyHouse.schema, tempCollectionName);
 
@@ -171,9 +202,9 @@ const processFile = async (filePath) => {
                 relax_column_count: true
             }));
 
-        // 3. PROCESS ON-THE-FLY
+        // 4. PROCESS ON-THE-FLY (PASS 2)
         for await (const record of parser) {
-            const processedRecord = processRecord(record, processedCount);
+            const processedRecord = processRecord(record, processedCount, postcodeCounts);
             
             if (processedRecord) {
                 batch.push(processedRecord);
@@ -253,6 +284,10 @@ try {
         
         importProgressTracker.total = processedCount;
         await moveCompletedFile(filePath);
+
+        if (postcodeCounts) {
+            postcodeCounts.clear();
+        }
 
         return { 
             processed: processedCount, 

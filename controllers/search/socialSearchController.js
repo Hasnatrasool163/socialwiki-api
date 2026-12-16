@@ -39,6 +39,8 @@ function formatSocialScrape(d) {
         linkedin: d.linkedin || null,
         pinterest: d.pinterest || null,
         youtube: d.youtube || null,
+        is_adult_content: !!d.is_adult_content,
+        is_mature: !!d.is_mature,
     };
 }
 
@@ -224,6 +226,15 @@ const searchSocialScrape = async (req, res) => {
         // Exclude blacklisted records from search
         query.is_blacklisted = { $ne: true };
 
+        // Enforce user account Content Maturity filter: 'safe_only' | 'safe_mature' (default) | 'all'
+        const maturityFilter = req.user?.contentMaturityFilter || 'safe_mature';
+        if (maturityFilter === 'safe_only') {
+            query.is_adult_content = { $ne: true };
+            query.is_mature = { $ne: true };
+        } else if (maturityFilter === 'safe_mature') {
+            query.is_adult_content = { $ne: true };
+        }
+
         const projection = {
             url: 1,
             date: 1,
@@ -236,6 +247,8 @@ const searchSocialScrape = async (req, res) => {
             linkedin: 1,
             pinterest: 1,
             youtube: 1,
+            is_adult_content: 1,
+            is_mature: 1,
             _id: 1
         };
 
@@ -257,8 +270,19 @@ const searchSocialScrape = async (req, res) => {
                     `http://www.${domain}`,
                     `https://www.${domain}`
                 ];
+                const fallbackQuery = {
+                    url: { $in: domainVariants },
+                    is_blacklisted: { $ne: true }
+                };
+                if (maturityFilter === 'safe_only') {
+                    fallbackQuery.is_adult_content = { $ne: true };
+                    fallbackQuery.is_mature = { $ne: true };
+                } else if (maturityFilter === 'safe_mature') {
+                    fallbackQuery.is_adult_content = { $ne: true };
+                }
+
                 cursorRows = await SocialScrape
-                    .find({ url: { $in: domainVariants }, is_blacklisted: { $ne: true } }, projection)
+                    .find(fallbackQuery, projection)
                     .sort({ _id: 1 })
                     .limit(lim + 1)
                     .maxTimeMS(MAX_TIME_MS)

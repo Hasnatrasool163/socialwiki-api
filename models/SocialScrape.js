@@ -23,6 +23,7 @@ const socialScrapeSchema = new mongoose.Schema({
   meta_description: String,
   is_blacklisted: { type: Boolean, default: false },
   is_adult_content: { type: Boolean },
+  is_mature: { type: Boolean },
 
 }, { timestamps: true, collection: 'socialscrapes', strict: false, autoIndex: false });
 

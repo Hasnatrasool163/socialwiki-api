@@ -157,7 +157,7 @@ const getPaginatedCompanies = async (req, res) => {
 
         // Build query with optimized search
         let query = {};
-        let sort = { date: -1 };
+        let sort = { createdAt: -1 };
         let projection = { 
             CompanyName: 1, 
             CompanyNumber: 1, 
@@ -168,6 +168,7 @@ const getPaginatedCompanies = async (req, res) => {
             'RegAddress.County': 1,
             CompanyStatus: 1,
             IncorporationDate: 1,
+            companies_at_postcode: 1,
             createdAt: 1 
         };
 

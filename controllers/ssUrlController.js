@@ -2,8 +2,26 @@ const ScreenshotUrl = require("../models/ScreenshotUrl");
 const axios = require('axios');
 const ssUrlLogger = require("../config/loggers/ssUrlLogger");
 const https = require('https');
+const { S3Client, HeadObjectCommand } = require('@aws-sdk/client-s3');
+require('../services/SsDeadImport.service');
 
 let indexSyncPromise = null;
+
+// S3 Client configuration for IDrive e2 image verification
+const endpoint = process.env.IDRIVE_ENDPOINT || 'https://p2b6.ldn.idrivee2-37.com';
+const region = process.env.IDRIVE_REGION || 'eu-west-2';
+const accessKeyId = process.env.IDRIVE_ACCESS_KEY_ID;
+const secretAccessKey = process.env.IDRIVE_SECRET_ACCESS_KEY;
+
+let s3Client = null;
+if (accessKeyId && secretAccessKey) {
+    s3Client = new S3Client({
+        endpoint,
+        region,
+        credentials: { accessKeyId, secretAccessKey },
+        forcePathStyle: true
+    });
+}
 
 // Create an HTTPS agent for connection pooling
 const httpsAgent = new https.Agent({
@@ -39,9 +57,50 @@ const checkImageWithRetry = async (url, retries = 3) => {
     }
 };
 
+// Check if image exists in IDrive e2 or via local Image Bridge
+const checkImageExists = async (bucketName, image, retries = 3) => {
+    if (s3Client) {
+        for (let i = 0; i < retries; i++) {
+            try {
+                const head = await s3Client.send(new HeadObjectCommand({
+                    Bucket: bucketName.toLowerCase(),
+                    Key: image
+                }));
+                return {
+                    status: 200,
+                    contentType: head.ContentType || 'image/webp'
+                };
+            } catch (err) {
+                const isNotFound = err.name === 'NoSuchKey' || 
+                                   err.name === 'NotFound' || 
+                                   (err['$metadata'] && err['$metadata'].httpStatusCode === 404);
+                if (isNotFound) {
+                    return { status: 404, contentType: null };
+                }
+                if (i === retries - 1) throw err;
+                await new Promise(resolve => setTimeout(resolve, 300 * Math.pow(2, i)));
+            }
+        }
+    }
+
+    // Fallback: Check via local Image Bridge route
+    const port = process.env.PORT || 5002;
+    const bridgeUrl = `http://127.0.0.1:${port}/api/image/${bucketName}/${image}`;
+    const response = await checkImageWithRetry(bridgeUrl, retries);
+    return {
+        status: response.status,
+        contentType: response.headers['content-type']
+    };
+};
+
 const escapeRegex = (value = '') => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+let indexesEnsured = false;
+
 const ensureSSUrlIndexes = async () => {
+    if (indexesEnsured) {
+        return;
+    }
     if (indexSyncPromise) {
         return indexSyncPromise;
     }
@@ -63,6 +122,11 @@ const ensureSSUrlIndexes = async () => {
             { url: 1, image: 1 },
             { unique: true, background: true, name: 'url_1_image_1' }
         );
+        await ScreenshotUrl.collection.createIndex(
+            { image: 1 },
+            { background: true, name: 'image_1' }
+        );
+        indexesEnsured = true;
     })();
 
     try {
@@ -72,9 +136,186 @@ const ensureSSUrlIndexes = async () => {
     }
 };
 
+// Verify single WebP image exists in bucket once before bulk upload starts
+const verifySSImage = async (req, res) => {
+    try {
+        const { bucketName, webpFileName, imageName } = req.body || {};
+        const cleanBucket = String(bucketName || '').trim();
+        const cleanImage = String(webpFileName || imageName || '').trim();
+
+        if (!cleanBucket || !cleanImage) {
+            return res.status(400).json({
+                exists: false,
+                status: 400,
+                message: 'Both bucketName and webpFileName are required.'
+            });
+        }
+
+        const imgCheck = await checkImageExists(cleanBucket, cleanImage);
+
+        if (imgCheck.status === 404) {
+            return res.status(200).json({
+                exists: false,
+                status: 404,
+                imagePath: `${cleanBucket}/${cleanImage}`,
+                message: `Image "${cleanImage}" was not found in bucket "${cleanBucket}". Bulk upload aborted.`
+            });
+        }
+
+        const contentType = (imgCheck.contentType || '').toLowerCase();
+        const imgExists = imgCheck.status === 200 &&
+            (contentType === 'image/webp' || contentType.includes('webp'));
+
+        if (!imgExists) {
+            return res.status(200).json({
+                exists: false,
+                status: imgCheck.status,
+                imagePath: `${cleanBucket}/${cleanImage}`,
+                message: `File "${cleanBucket}/${cleanImage}" is not a valid WebP image (Status: ${imgCheck.status}, Type: ${contentType || 'unknown'}). Bulk upload aborted.`
+            });
+        }
+
+        return res.status(200).json({
+            exists: true,
+            status: 200,
+            imagePath: `${cleanBucket}/${cleanImage}`,
+            message: `Verified "${cleanBucket}/${cleanImage}" exists in storage.`
+        });
+    } catch (error) {
+        ssUrlLogger.error('Single image verification failed', { reason: error.message });
+        return res.status(500).json({
+            exists: false,
+            status: 500,
+            message: `Error checking image in bucket: ${error.message}`
+        });
+    }
+};
+
+// Helper to execute high-speed bulkWrite upserts by URL
+const executeBulkUpsert = async (entries, errorMessages) => {
+    if (!entries || entries.length === 0) {
+        return { success: 0, duplicates: 0, errors: 0 };
+    }
+
+    const bulkOps = entries.map(({ url, image }) => ({
+        updateOne: {
+            filter: { url },
+            update: {
+                $set: { image },
+                $setOnInsert: {
+                    is_blacklisted: false,
+                    is_adult_content: false
+                }
+            },
+            upsert: true
+        }
+    }));
+
+    try {
+        const result = await ScreenshotUrl.bulkWrite(bulkOps, {
+            ordered: false,
+            writeConcern: { w: 1 }
+        });
+
+        const upserted = result.upsertedCount ?? result.nUpserted ?? 0;
+        const modified = result.modifiedCount ?? result.nModified ?? 0;
+        const matched = result.matchedCount ?? result.nMatched ?? 0;
+        const unchanged = Math.max(0, matched - modified);
+
+        return {
+            success: upserted + modified,
+            duplicates: unchanged,
+            errors: 0
+        };
+    } catch (error) {
+        const isBulkWriteError = error.name === 'BulkWriteError' || error.name === 'MongoBulkWriteError';
+        const writeErrors = Array.isArray(error.writeErrors)
+            ? error.writeErrors
+            : Array.isArray(error.result?.writeErrors)
+                ? error.result.writeErrors
+                : [];
+
+        const resObj = error.result || {};
+        const upserted = resObj.upsertedCount ?? resObj.nUpserted ?? 0;
+        const modified = resObj.modifiedCount ?? resObj.nModified ?? 0;
+        const matched = resObj.matchedCount ?? resObj.nMatched ?? 0;
+        const unchanged = Math.max(0, matched - modified);
+
+        let batchSuccess = upserted + modified;
+        let batchDuplicates = unchanged;
+        let batchOtherErrors = 0;
+
+        if (isBulkWriteError && writeErrors.length > 0) {
+            const staleCleanupOps = [];
+
+            writeErrors.forEach((writeError, idx) => {
+                const writeErrorCode = writeError.code
+                    || writeError.err?.code
+                    || writeError.errorResponse?.code
+                    || writeError?.errInfo?.code;
+                const writeErrorMessage = writeError.errmsg
+                    || writeError.message
+                    || writeError.err?.errmsg
+                    || writeError.err?.message
+                    || writeError.errorResponse?.errmsg
+                    || writeError.errorResponse?.message
+                    || 'Unknown write error';
+
+                if (writeErrorCode === 11000) {
+                    // A document with { url, image } already exists alongside a stale doc for the same url
+                    const opIndex = writeError.index ?? writeError.err?.index;
+                    if (typeof opIndex === 'number' && entries[opIndex]) {
+                        const { url, image } = entries[opIndex];
+                        staleCleanupOps.push({
+                            deleteMany: {
+                                filter: { url, image: { $ne: image } }
+                            }
+                        });
+                        batchSuccess++;
+                    } else {
+                        batchDuplicates++;
+                    }
+                } else {
+                    batchOtherErrors++;
+                    const msg = `DB Error: ${writeErrorMessage}`;
+                    errorMessages.push(msg);
+                    ssUrlLogger.error('Database Write Error', {
+                        reason: msg,
+                        writeErrorIndex: idx,
+                        writeErrorCode
+                    });
+                }
+            });
+
+            if (staleCleanupOps.length > 0) {
+                try {
+                    await ScreenshotUrl.bulkWrite(staleCleanupOps, { ordered: false });
+                } catch {}
+            }
+        } else if (error.code === 11000) {
+            batchDuplicates += Math.max(1, entries.length - batchSuccess);
+        } else {
+            batchOtherErrors = Math.max(1, entries.length - batchSuccess - batchDuplicates);
+            const msg = `Database error: ${error.message}`;
+            errorMessages.push(msg);
+            ssUrlLogger.error('Database Fatal Error', {
+                reason: msg,
+                errorName: error.name,
+                errorCode: error.code
+            });
+        }
+
+        return {
+            success: batchSuccess,
+            duplicates: batchDuplicates,
+            errors: batchOtherErrors
+        };
+    }
+};
+
 const importSSUrl = async (req, res) => {
     try {
-        const { chunk, bucketName } = req.body;
+        const { chunk, bucketName, webpFileName, skipImageCheck } = req.body;
 
         if (!chunk || !Array.isArray(chunk) || !bucketName) {
             return res.status(400).json({
@@ -94,6 +335,9 @@ const importSSUrl = async (req, res) => {
 
         await ensureSSUrlIndexes();
 
+        const cleanBucket = String(bucketName).trim();
+        const cleanSingleImage = webpFileName ? String(webpFileName).trim() : '';
+
         let totalCount = 0;
         let successCount = 0;
         let errorsCount = 0;
@@ -103,8 +347,92 @@ const importSSUrl = async (req, res) => {
         let errorMessages = [];
         let resultDebug = [];
 
-        const entriesToInsert = [];
-        const processedUrlImageKeys = new Set();
+        // ============================================================================
+        // MODE 1: Single-Image Bulk Upload Mode (webpFileName provided)
+        // Checks the image in the bucket at most ONCE (if not already pre-verified),
+        // then performs a fast bulkWrite updateOne upsert for all URLs in the chunk.
+        // ============================================================================
+        if (cleanSingleImage) {
+            const imagePath = `${cleanBucket}/${cleanSingleImage}`;
+
+            if (!skipImageCheck) {
+                const imgCheck = await checkImageExists(cleanBucket, cleanSingleImage);
+                const contentType = (imgCheck.contentType || '').toLowerCase();
+                const imgExists = imgCheck.status === 200 &&
+                    (contentType === 'image/webp' || contentType.includes('webp'));
+
+                if (imgCheck.status === 404 || !imgExists) {
+                    const abortMsg = imgCheck.status === 404
+                        ? `Image not found in storage: ${imagePath}. Bulk upload aborted.`
+                        : `Image not a valid WebP image: ${imagePath} (Status: ${imgCheck.status}, Type: ${contentType}). Bulk upload aborted.`;
+                    return res.status(404).json({
+                        status: 0,
+                        success: 0,
+                        errors: chunk.length,
+                        totalcount: chunk.length,
+                        notfound: chunk.length,
+                        duplicates: 0,
+                        errormessages: abortMsg,
+                        resultdebug: abortMsg,
+                        notfound_urls: []
+                    });
+                }
+            }
+
+            const entriesToUpsert = [];
+            const seenUrlsInChunk = new Set();
+
+            for (let i = 0; i < chunk.length; i++) {
+                const csvLine = chunk[i];
+                totalCount++;
+
+                const rawUrl = typeof csvLine === 'string' ? csvLine : csvLine?.url;
+                const url = rawUrl ? String(rawUrl).trim() : '';
+
+                if (!url) {
+                    const msg = 'Line without URL found.';
+                    errorMessages.push(msg);
+                    errorsCount++;
+                    continue;
+                }
+
+                if (seenUrlsInChunk.has(url)) {
+                    duplicateCount++;
+                    continue;
+                }
+                seenUrlsInChunk.add(url);
+
+                entriesToUpsert.push({
+                    url,
+                    image: imagePath
+                });
+            }
+
+            if (entriesToUpsert.length > 0) {
+                const writeStats = await executeBulkUpsert(entriesToUpsert, errorMessages);
+                successCount += writeStats.success;
+                duplicateCount += writeStats.duplicates;
+                errorsCount += writeStats.errors;
+            }
+
+            return res.json({
+                status: (successCount > 0 || duplicateCount > 0) ? 1 : 0,
+                success: successCount,
+                errors: errorsCount,
+                totalcount: totalCount,
+                notfound: notFoundCount,
+                duplicates: duplicateCount,
+                errormessages: errorMessages.join('<br>'),
+                resultdebug: resultDebug.join('<br>'),
+                notfound_urls: notFoundUrls
+            });
+        }
+
+        // ============================================================================
+        // MODE 2: Per-Row Image Mode (legacy CSV with both 'url' and 'image' columns)
+        // ============================================================================
+        const entriesToUpsert = [];
+        const processedUrlsInChunk = new Set();
 
         // Optimizing Batch Size for Speed
         const BATCH_SIZE = 50;
@@ -112,7 +440,7 @@ const importSSUrl = async (req, res) => {
             const batch = chunk.slice(i, i + BATCH_SIZE);
 
             // Process batch concurrently
-            await Promise.all(batch.map(async (csvLine, index) => {
+            await Promise.all(batch.map(async (csvLine) => {
                 totalCount++;
 
                 if (!csvLine.url || !csvLine.image) {
@@ -135,38 +463,37 @@ const importSSUrl = async (req, res) => {
                 }
 
                 try {
-                    const imageUrl = `https://h1m7.c11.e2-4.dev/${bucketName}/${image}`;
-                    const imagePath = `${bucketName}/${image}`;
-                    const compositeKey = `${url}__${imagePath}`;
+                    const imagePath = `${cleanBucket}/${image}`;
 
-                    if (processedUrlImageKeys.has(compositeKey)) {
-                        duplicateCount++; // Tracking internal duplicates in chunk by url+image
+                    if (processedUrlsInChunk.has(url)) {
+                        duplicateCount++;
                         return;
                     }
-                    processedUrlImageKeys.add(compositeKey);
+                    processedUrlsInChunk.add(url);
 
-                    const response = await checkImageWithRetry(imageUrl);
+                    const imgCheck = await checkImageExists(cleanBucket, image);
 
-                    if (response.status === 404) {
+                    if (imgCheck.status === 404) {
                         notFoundCount++;
                         notFoundUrls.push(url);
-                        resultDebug.push(`Image not found at URL: ${bucketName}/${image}`);
+                        resultDebug.push(`Image not found in storage: ${cleanBucket}/${image}`);
                         return;
                     }
 
-                    const imgExists = response.status === 200 &&
-                        response.headers['content-type'] === 'image/webp';
+                    const contentType = (imgCheck.contentType || '').toLowerCase();
+                    const imgExists = imgCheck.status === 200 &&
+                        (contentType === 'image/webp' || contentType.includes('webp'));
 
                     if (!imgExists) {
                         notFoundCount++;
                         notFoundUrls.push(url);
-                        const msg = `Image not a WebP image or error: ${bucketName}/${image} (Status: ${response.status})`;
+                        const msg = `Image not a WebP image or error: ${cleanBucket}/${image} (Status: ${imgCheck.status}, Type: ${contentType})`;
                         resultDebug.push(msg);
-                        ssUrlLogger.error(msg, { url: imageUrl, image, reason: `Invalid Content Type or Status ${response.status}` });
+                        ssUrlLogger.error(msg, { bucketName: cleanBucket, image, reason: `Invalid Content Type or Status ${imgCheck.status}` });
                         return;
                     }
 
-                    entriesToInsert.push({
+                    entriesToUpsert.push({
                         url,
                         image: imagePath
                     });
@@ -184,127 +511,13 @@ const importSSUrl = async (req, res) => {
                 }
             }));
 
-            // Insert batch
-            if (entriesToInsert.length > 0) {
-                try {
-                    const result = await ScreenshotUrl.insertMany(entriesToInsert, {
-                        ordered: false,
-                        writeConcern: { w: 1 }
-                    });
-                    successCount += result.length;
-
-                    // Note: With w:0, result might not strictly return nInserted in all drivers, 
-                    // but usually it does or simply implies success if no error thrown.
-                    // If result.length is undefined (legacy), assume entriesToInsert.length.
-                    if (result && typeof result.length === 'undefined') {
-                        // fallback if insertMany returns varying result format
-                        // In Mongoose insertMany returns the documents.
-                    }
-
-                } catch (error) {
-                    // Normalize bulk write error shapes across Mongo/Mongoose versions.
-                    const isBulkWriteError = error.name === 'BulkWriteError' || error.name === 'MongoBulkWriteError';
-                    const writeErrors = Array.isArray(error.writeErrors)
-                        ? error.writeErrors
-                        : Array.isArray(error.result?.writeErrors)
-                            ? error.result.writeErrors
-                            : [];
-                    let currentBatchSuccess = 0;
-                    let batchDuplicates = 0;
-                    let batchOtherErrors = 0;
-
-                    // If it's a BulkWriteError, process all write errors
-                    if (isBulkWriteError && writeErrors.length > 0) {
-                        // Count successful inserts
-                        if (error.result && error.result.nInserted) {
-                            currentBatchSuccess = error.result.nInserted;
-                        } else if (error.insertedDocs) {
-                            currentBatchSuccess = error.insertedDocs.length;
-                        }
-
-                        // Count duplicates vs other errors
-                        writeErrors.forEach((writeError, idx) => {
-                            const writeErrorCode = writeError.code
-                                || writeError.err?.code
-                                || writeError.errorResponse?.code
-                                || writeError?.errInfo?.code;
-                            const writeErrorMessage = writeError.errmsg
-                                || writeError.message
-                                || writeError.err?.errmsg
-                                || writeError.err?.message
-                                || writeError.errorResponse?.errmsg
-                                || writeError.errorResponse?.message
-                                || 'Unknown write error';
-
-                            if (writeErrorCode === 11000) {
-                                batchDuplicates++;
-                            } else {
-                                batchOtherErrors++;
-                                const msg = `DB Error: ${writeErrorMessage}`;
-                                errorMessages.push(msg);
-                                ssUrlLogger.error('Database Write Error', {
-                                    reason: msg,
-                                    writeErrorIndex: idx,
-                                    writeErrorCode,
-                                    writeError
-                                });
-                            }
-                        });
-                    } 
-                    // If it's a single duplicate error (not BulkWriteError)
-                    else if (error.code === 11000) {
-                        // When single duplicate error is thrown for unordered inserts,
-                        // treat remaining failed rows as duplicates for accurate stats.
-                        batchDuplicates = Math.max(1, entriesToInsert.length - currentBatchSuccess);
-                    } 
-                    // Unknown error
-                    else {
-                        // Some driver versions surface duplicate details under keyPattern/keyValue.
-                        if (error.keyPattern && (error.keyPattern.url === 1 || error.keyPattern.image === 1)) {
-                            batchDuplicates = Math.max(1, entriesToInsert.length - currentBatchSuccess);
-                        } else {
-                            batchOtherErrors = entriesToInsert.length;
-                        }
-                        const msg = `Database error: ${error.message}`;
-                        errorMessages.push(msg);
-                        ssUrlLogger.error('Database Fatal Error', { 
-                            reason: msg, 
-                            errorName: error.name,
-                            errorCode: error.code,
-                            writeErrorCount: writeErrors.length,
-                            keyPattern: error.keyPattern,
-                            keyValue: error.keyValue
-                        });
-                    }
-
-                    // Keep PM2 output clean: duplicate-only batches are expected with unordered inserts.
-                    if (batchOtherErrors > 0) {
-                        ssUrlLogger.warn('Batch insert completed with non-duplicate write errors', {
-                            errorName: error.name,
-                            errorCode: error.code,
-                            isBulkWriteError,
-                            writeErrorCount: writeErrors.length,
-                            entriesToInsertCount: entriesToInsert.length,
-                            currentBatchSuccess,
-                            batchDuplicates,
-                            batchOtherErrors,
-                            totalSuccessCount: successCount + currentBatchSuccess,
-                            totalDuplicateCount: duplicateCount + batchDuplicates
-                        });
-                    } else if (batchDuplicates > 0) {
-                        ssUrlLogger.debug('Batch insert had duplicate rows only', {
-                            currentBatchSuccess,
-                            batchDuplicates,
-                            totalSuccessCount: successCount + currentBatchSuccess,
-                            totalDuplicateCount: duplicateCount + batchDuplicates
-                        });
-                    }
-
-                    successCount += currentBatchSuccess;
-                    duplicateCount += batchDuplicates;
-                    errorsCount += batchOtherErrors;
-                }
-                entriesToInsert.length = 0;
+            // Upsert batch via bulkWrite
+            if (entriesToUpsert.length > 0) {
+                const writeStats = await executeBulkUpsert(entriesToUpsert, errorMessages);
+                successCount += writeStats.success;
+                duplicateCount += writeStats.duplicates;
+                errorsCount += writeStats.errors;
+                entriesToUpsert.length = 0;
             }
 
             // Reduced delay for higher throughput
@@ -312,7 +525,6 @@ const importSSUrl = async (req, res) => {
         }
 
         // Calculate errors as records that weren't successful, notFound, or duplicates
-        // Only do this for records counted in totalCount but not accounted for elsewhere
         const accounted = successCount + notFoundCount + duplicateCount + errorsCount;
         if (accounted < totalCount) {
             errorsCount += (totalCount - accounted);
@@ -348,11 +560,20 @@ const importSSUrl = async (req, res) => {
 }
 
 const totalCount = async (req, res) => {
-    const count = await ScreenshotUrl.countDocuments();
-    res.json({
-        collectionName: 'screenshotUrls',
-        totalCount: count,
-    });
+    try {
+        const count = await ScreenshotUrl.estimatedDocumentCount();
+        res.json({
+            collectionName: 'screenshotUrls',
+            totalCount: count,
+        });
+    } catch (error) {
+        ssUrlLogger.error('SS URL count failed', { reason: error.message });
+        res.status(500).json({
+            collectionName: 'screenshotUrls',
+            totalCount: 0,
+            error: error.message
+        });
+    }
 }
 
 const searchSSUrls = async (req, res) => {
@@ -366,7 +587,13 @@ const searchSSUrls = async (req, res) => {
         }
 
         if (image && String(image).trim()) {
-            query.image = { $regex: escapeRegex(String(image).trim()), $options: 'i' };
+            const imgTrim = String(image).trim();
+            if (/^img\d+\/?$/i.test(imgTrim)) {
+                const lowerPrefix = imgTrim.toLowerCase().endsWith('/') ? imgTrim.toLowerCase() : `${imgTrim.toLowerCase()}/`;
+                query.image = { $gte: lowerPrefix, $lt: `${lowerPrefix}\uffff` };
+            } else {
+                query.image = { $regex: escapeRegex(imgTrim), $options: 'i' };
+            }
         }
 
         const pageNum = Math.max(1, parseInt(page, 10) || 1);
@@ -417,6 +644,7 @@ const dropAll = async (req, res) => {
 
 
 module.exports = {
+    verifySSImage,
     importSSUrl,
     dropAll,
     totalCount,

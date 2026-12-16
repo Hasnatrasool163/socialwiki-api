@@ -13,13 +13,18 @@
 const mongoose = require('mongoose');
 const { LRUCache } = require('lru-cache');
 const PostcodeDistrict = require('../models/PostcodeDistrict');
-const AddressMasterMerged = require('../models/AddressMasterMerged');
 const NotFoundQueue = require('../models/NotFoundQueue');
 const SearchEvent = require('../models/SearchEvent');
 const UsageDaily = require('../models/UsageDaily');
 const logger = require('../config/logger');
 const { getPostcodeCentroid } = require('../services/centroidService');
 const { locateAddress, searchNominatim, reverseNominatim } = require('../services/geocoderService');
+const hmrcVatService = require('../services/hmrcVatService');
+const {
+    resolveRequestAddressTier,
+    getRmCollection,
+    applyNominatimDoorGuard
+} = require('../services/rmTierGuard');
 
 // Fixed unit hint labels in priority order (Phase 3 addendum)
 const STRUCTURAL_HINT_DEFINITIONS = [
@@ -75,10 +80,46 @@ function detectUnitHints(rows, streetLower, typedNumber, typedName) {
     return hints;
 }
 
-// LRU Caches for sub-10ms performance
+function detectUnitHintsFromPropPrice(propRows, streetLower, typedNumber, typedName) {
+    if (!Array.isArray(propRows) || propRows.length === 0) return [];
+    const matchedSaons = [];
+    const allSaons = [];
+
+    for (const r of propRows) {
+        const saon = (r.saon || '').trim();
+        if (!saon) continue;
+        allSaons.push(saon);
+        const rStreet = (r.street || '').trim().toLowerCase();
+        if (streetLower && rStreet && rStreet !== streetLower) continue;
+
+        const paon = (r.paon || '').trim().toLowerCase();
+        if (typedNumber && paon && (paon === typedNumber.toLowerCase() || paon.startsWith(typedNumber.toLowerCase()))) {
+            matchedSaons.push(saon);
+        } else if (typedName && paon && paon.includes(typedName.toLowerCase())) {
+            matchedSaons.push(saon);
+        }
+    }
+
+    const joined = (matchedSaons.length > 0 ? matchedSaons : allSaons).join('\n');
+    if (!joined) return [];
+
+    const hints = [];
+    for (const item of STRUCTURAL_HINT_DEFINITIONS) {
+        if (item.regex.test(joined)) {
+            hints.push(item.label);
+            if (hints.length === 3) break;
+        }
+    }
+    return hints;
+}
+
+// LRU Caches for sub-10ms performance (ALL keys MUST be prefixed with addressTier)
 const streetCache = new LRUCache({ max: 5000, ttl: 1000 * 60 * 60 * 24 }); // 24h
 const areaCache = new LRUCache({ max: 500, ttl: 1000 * 60 * 60 * 24 });
-const probeTracker = new LRUCache({ max: 10000, ttl: 1000 * 60 }); // 1 min probe rate limit
+const probeTracker = new LRUCache({ max: 10000, ttl: 1000 * 60 }); // 1 min per-street probe rate limit
+const userValidateTracker = new LRUCache({ max: 10000, ttl: 1000 * 60 }); // 1 min per-user global validation cap
+const userNominatimTracker = new LRUCache({ max: 10000, ttl: 1000 * 60 }); // 1 min per-user Nominatim cap
+const userInsideLookupTracker = new LRUCache({ max: 10000, ttl: 1000 * 60 }); // 1 min per-user inside-level lookup cap
 
 // Stop words for business search
 const BUSINESS_STOP_WORDS = new Set([
@@ -348,18 +389,25 @@ function normalizePostcode(raw) {
  */
 async function recordUsage(user, type, queryTerm) {
     try {
-        if (!user || user.role === 'admin') return;
+        // If searchSessionLimiter already attached req.searchUsage, it logs SearchEvent & UsageDaily automatically on res.json()
+        const uid = user?.id || user?._id;
+        if (!uid || user.role === 'admin') return;
         const today = new Date().toISOString().slice(0, 10);
         await UsageDaily.findOneAndUpdate(
-            { userId: user._id, date: today },
-            { $inc: { count: 1 } },
+            { userId: uid, date: today },
+            {
+                $inc: { searchCount: 1 },
+                $setOnInsert: { plan: user.plan || user.level || 'free' }
+            },
             { upsert: true }
         );
         await SearchEvent.create({
-            userId: user._id,
-            type,
-            query: queryTerm,
-            timestamp: new Date()
+            userId: uid,
+            queryType: 'address',
+            normalizedQuery: String(queryTerm || '').trim().toLowerCase(),
+            datasetsSearched: [type || 'rm_validate'],
+            found: true,
+            time: new Date()
         });
     } catch (e) {
         logger.error(`Usage recording error: ${e.message}`);
@@ -371,6 +419,7 @@ async function recordUsage(user, type, queryTerm) {
 // ============================================================================
 const getPostcodes = async (req, res) => {
     try {
+        const { addressTier } = await resolveRequestAddressTier(req);
         const rawQ = (req.query.q || '').trim().toUpperCase();
         if (!rawQ) {
             return res.json({ postcodes: [], hint: 'Enter a postcode, for example DN41 7' });
@@ -403,12 +452,15 @@ const getPostcodes = async (req, res) => {
                 ...activeFilter
             });
 
-            // 2. Fallback: check if address_master_merged or UK Nominatim/centroid has this full postcode
+            // 2. Fallback: Premium tier may check RM address_master_merged; Basic tier uses OS Code-Point centroid + Nominatim only
             if (!exactDoc) {
-                const masterDoc = await db.collection('address_master_merged').findOne(
-                    { postcode: normQ },
-                    { projection: { postcode: 1, district: 1 } }
-                );
+                let masterDoc = null;
+                if (addressTier === 'premium') {
+                    masterDoc = await getRmCollection(db, 'address_master_merged', addressTier).findOne(
+                        { postcode: normQ },
+                        { projection: { postcode: 1, district: 1 } }
+                    );
+                }
                 if (masterDoc) {
                     exactDoc = { postcode: normQ, district: masterDoc.district || '' };
                 } else {
@@ -476,7 +528,7 @@ const getPostcodes = async (req, res) => {
             }).project({ postcode: 1, district: 1, _id: 0 }).sort({ postcode: 1 }).limit(limit + 1).toArray();
         }
 
-        // Fallback to postcode_centroids if postcode_district had 0 active matches (e.g. SW1A 1 / SW1A 1A)
+        // Fallback to postcode_centroids (OS Code-Point Open) if postcode_district had 0 active matches
         if (rows.length === 0 && (isSector || isOutcode)) {
             const centroidDocs = await db.collection('postcode_centroids').find({
                 postcode: { $gte: rangePrefix, $lt: `${rangePrefix}\uffff` }
@@ -508,8 +560,18 @@ const getPostcodes = async (req, res) => {
 // ============================================================================
 const MAX_STREETS = 200;
 
+function titleCaseStreet(s) {
+    if (!s) return '';
+    return String(s)
+        .trim()
+        .replace(/\s+/g, ' ')
+        .toLowerCase()
+        .replace(/\b([a-z])/g, (m) => m.toUpperCase());
+}
+
 const getStreets = async (req, res) => {
     try {
+        const { addressTier } = await resolveRequestAddressTier(req);
         const rawPc = (req.query.postcode || '').trim().toUpperCase();
         const pc = normalizePostcode(rawPc);
 
@@ -517,14 +579,13 @@ const getStreets = async (req, res) => {
             return res.status(400).json({ error: 'Valid postcode, sector, or outcode is required' });
         }
 
-        // Check LRU cache
-        if (streetCache.has(pc)) {
-            return res.json(streetCache.get(pc));
+        // Tier-isolated LRU cache key so Premium RM data can NEVER leak to Basic tier
+        const tierCacheKey = `${addressTier}:${pc}`;
+        if (streetCache.has(tierCacheKey)) {
+            return res.json(streetCache.get(tierCacheKey));
         }
 
         const db = req.app.locals.db || mongoose.connection.db;
-        const coll = db.collection('address_master_merged');
-
         let effectivePc = pc;
         const isFull = /^[A-Z]{1,2}[0-9][A-Z0-9]?\s+[0-9][A-Z]{2}$/i.test(effectivePc);
 
@@ -532,111 +593,142 @@ const getStreets = async (req, res) => {
         const streetSet = new Set();
         const fallbackPremisesSet = new Set();
 
-        if (isFull) {
-            // 1. Exact full postcode lookup in address_master_merged (covered by { postcode: 1, district: 1, address: 1 } index)
-            const rows = await coll.find({ postcode: effectivePc })
-                .project({ address: 1, district: 1, postcode: 1, _id: 0 })
-                .maxTimeMS(500)
-                .toArray();
+        if (addressTier === 'premium') {
+            // PREMIUM / ADMIN TIER: Full RM address_master_merged via data-layer guard
+            const coll = getRmCollection(db, 'address_master_merged', addressTier);
 
-            for (const row of rows) {
-                if (!town && row.district) town = row.district;
-                if (row.address) {
-                    const parsed = parseAddressRow(row.address);
-                    if (parsed && parsed.street) {
-                        streetSet.add(parsed.street);
-                    } else if (parsed && parsed.premises && parsed.premises.length > 0) {
-                        fallbackPremisesSet.add(cleanStreetName(parsed.premises.join(', ')));
+            if (isFull) {
+                const rows = await coll.find({ postcode: effectivePc })
+                    .project({ address: 1, district: 1, postcode: 1, _id: 0 })
+                    .maxTimeMS(500)
+                    .toArray();
+
+                for (const row of rows) {
+                    if (!town && row.district) town = row.district;
+                    if (row.address) {
+                        const parsed = parseAddressRow(row.address);
+                        if (parsed && parsed.street) {
+                            streetSet.add(parsed.street);
+                        } else if (parsed && parsed.premises && parsed.premises.length > 0) {
+                            fallbackPremisesSet.add(cleanStreetName(parsed.premises.join(', ')));
+                        }
                     }
                 }
-            }
 
-            if (streetSet.size === 0 && fallbackPremisesSet.size > 0) {
-                for (const p of fallbackPremisesSet) streetSet.add(p);
+                if (streetSet.size === 0 && fallbackPremisesSet.size > 0) {
+                    for (const p of fallbackPremisesSet) streetSet.add(p);
+                }
+            } else {
+                const buildRangePrefix = (code) => (code.includes(' ') ? code : `${code} `);
+                let rangePrefix = buildRangePrefix(effectivePc);
+
+                let rows = await coll.find({
+                    postcode: { $gte: rangePrefix, $lt: `${rangePrefix}\uffff` }
+                })
+                    .project({ address: 1, district: 1, postcode: 1, _id: 0 })
+                    .maxTimeMS(500)
+                    .toArray()
+                    .catch(() => []);
+
+                if (rows.length === 0 && !effectivePc.includes(' ')) {
+                    rows = await coll.find({
+                        postcode: { $gte: effectivePc, $lt: `${effectivePc}\uffff` }
+                    })
+                        .project({ address: 1, district: 1, postcode: 1, _id: 0 })
+                        .maxTimeMS(500)
+                        .toArray()
+                        .catch(() => []);
+                }
+
+                if (rows.length === 0 && /^([A-Z]{1,2}[0-9])\s+([0-9])$/i.test(effectivePc)) {
+                    const collapsed = effectivePc.replace(/\s+/g, '');
+                    const collapsedPrefix = `${collapsed} `;
+                    rows = await coll.find({
+                        postcode: { $gte: collapsedPrefix, $lt: `${collapsedPrefix}\uffff` }
+                    })
+                        .project({ address: 1, district: 1, postcode: 1, _id: 0 })
+                        .maxTimeMS(500)
+                        .toArray()
+                        .catch(() => []);
+                    if (rows.length > 0) {
+                        effectivePc = collapsed;
+                    }
+                }
+
+                for (const row of rows) {
+                    if (!town && row.district) town = row.district;
+                    if (row.address) {
+                        const parsed = parseAddressRow(row.address);
+                        if (parsed && parsed.street) {
+                            streetSet.add(parsed.street);
+                        } else if (parsed && parsed.premises && parsed.premises.length > 0) {
+                            fallbackPremisesSet.add(cleanStreetName(parsed.premises.join(', ')));
+                        }
+                    }
+                }
+
+                if (streetSet.size === 0 && fallbackPremisesSet.size > 0) {
+                    for (const p of fallbackPremisesSet) streetSet.add(p);
+                }
             }
         } else {
-            // 2. Sector ("DN41 7") or Outcode ("DN41") lookup directly on address_master_merged
-            // Uses covered compound index { postcode: 1, district: 1, address: 1 } with maxTimeMS(500) and no 2,500-row cap
-            const buildRangePrefix = (code) => (code.includes(' ') ? code : `${code} `);
-            let rangePrefix = buildRangePrefix(effectivePc);
+            // BASIC TIER (OSM + HM Land Registry prop_price OGL only — ZERO RM/PAF reads)
+            const propColl = db.collection('prop_price');
+            const propQuery = isFull
+                ? { postcode: effectivePc }
+                : { postcode: { $gte: effectivePc.includes(' ') ? effectivePc : `${effectivePc} `, $lt: `${effectivePc.includes(' ') ? effectivePc : `${effectivePc} `}\uffff` } };
 
-            let rows = await coll.find({
-                postcode: { $gte: rangePrefix, $lt: `${rangePrefix}\uffff` }
-            })
-                .project({ address: 1, district: 1, postcode: 1, _id: 0 })
-                .maxTimeMS(500)
+            const propRows = await propColl.find(propQuery)
+                .project({ street: 1, town: 1, district: 1, _id: 0 })
+                .limit(500)
+                .maxTimeMS(400)
                 .toArray()
                 .catch(() => []);
 
-            // If outcode with trailing space had 0 matches (e.g. "SW1" where postcodes are "SW1A 1AA"), try prefix without space
-            if (rows.length === 0 && !effectivePc.includes(' ')) {
-                rows = await coll.find({
-                    postcode: { $gte: effectivePc, $lt: `${effectivePc}\uffff` }
-                })
-                    .project({ address: 1, district: 1, postcode: 1, _id: 0 })
-                    .maxTimeMS(500)
-                    .toArray()
-                    .catch(() => []);
-            }
-
-            // If 2-digit outcode was typed with a space (e.g. "AL1 0" or "DN4 1") and returned 0 docs, try collapsed outcode ("AL10" / "DN41")
-            if (rows.length === 0 && /^([A-Z]{1,2}[0-9])\s+([0-9])$/i.test(effectivePc)) {
-                const collapsed = effectivePc.replace(/\s+/g, '');
-                const collapsedPrefix = `${collapsed} `;
-                rows = await coll.find({
-                    postcode: { $gte: collapsedPrefix, $lt: `${collapsedPrefix}\uffff` }
-                })
-                    .project({ address: 1, district: 1, postcode: 1, _id: 0 })
-                    .maxTimeMS(500)
-                    .toArray()
-                    .catch(() => []);
-                if (rows.length > 0) {
-                    effectivePc = collapsed;
+            const seenStreetLower = new Set();
+            for (const pr of propRows) {
+                if (!town && (pr.town || pr.district)) {
+                    town = titleCaseStreet(pr.town || pr.district);
                 }
-            }
-
-            for (const row of rows) {
-                if (!town && row.district) town = row.district;
-                if (row.address) {
-                    const parsed = parseAddressRow(row.address);
-                    if (parsed && parsed.street) {
-                        streetSet.add(parsed.street);
-                    } else if (parsed && parsed.premises && parsed.premises.length > 0) {
-                        fallbackPremisesSet.add(cleanStreetName(parsed.premises.join(', ')));
+                if (pr.street && pr.street.trim()) {
+                    const cleanSt = titleCaseStreet(pr.street);
+                    const key = cleanSt.toLowerCase();
+                    if (!seenStreetLower.has(key)) {
+                        seenStreetLower.add(key);
+                        streetSet.add(cleanSt);
                     }
                 }
-            }
-
-            if (streetSet.size === 0 && fallbackPremisesSet.size > 0) {
-                for (const p of fallbackPremisesSet) streetSet.add(p);
             }
         }
 
         const centroid = await getPostcodeCentroid(effectivePc);
 
-        // 3. Fallback to local UK Nominatim if streetSet is still empty (e.g. EH1 1YZ, SW1A 1AA, or org-only postcode)
-        if (streetSet.size === 0) {
-
-            if (streetSet.size === 0) {
-                try {
-                    const nomHits = await searchNominatim({ postalcode: effectivePc, limit: 10 });
-                    for (const hit of nomHits || []) {
-                        const addr = hit.address || {};
-                        const road = addr.road || addr.pedestrian || addr.street || addr.residential || addr.footway || addr.place || addr.building || addr.tourism || addr.amenity || addr.office || addr.historic || '';
-                        if (road) streetSet.add(cleanStreetName(road));
-                        if (!town) {
-                            town = addr.city || addr.town || addr.village || addr.city_district || addr.suburb || addr.county || '';
+        // OSM / Self-hosted UK Nominatim street enrichment (always runs for Basic if < 5 streets or empty, and as fallback for Premium)
+        if (streetSet.size === 0 || (addressTier !== 'premium' && streetSet.size < 5)) {
+            const seenLower = new Set(Array.from(streetSet).map(s => s.toLowerCase()));
+            try {
+                const nomHits = await searchNominatim({ postalcode: effectivePc, limit: 15 });
+                for (const hit of nomHits || []) {
+                    const addr = hit.address || {};
+                    const road = addr.road || addr.pedestrian || addr.street || addr.residential || addr.footway || addr.place || '';
+                    if (road) {
+                        const cleanRoad = cleanStreetName(road);
+                        if (cleanRoad && !seenLower.has(cleanRoad.toLowerCase())) {
+                            seenLower.add(cleanRoad.toLowerCase());
+                            streetSet.add(cleanRoad);
                         }
                     }
-                } catch (_) {}
-            }
+                    if (!town) {
+                        town = addr.city || addr.town || addr.village || addr.city_district || addr.suburb || addr.county || '';
+                    }
+                }
+            } catch (_) {}
 
             if (streetSet.size === 0 && centroid) {
                 try {
-                    // Query both zoom 16 (nearest street segment in Nominatim) and zoom 18 (exact building/landmark)
                     const [revStreet, revBuilding] = await Promise.allSettled([
                         reverseNominatim({ lat: centroid.lat, lon: centroid.lon, zoom: 16 }),
-                        reverseNominatim({ lat: centroid.lat, lon: centroid.lon, zoom: 18 })
+                        reverseNominatim({ lat: centroid.lat, lon: centroid.lon, zoom: 17 })
                     ]);
 
                     for (const resItem of [revStreet, revBuilding]) {
@@ -644,10 +736,12 @@ const getStreets = async (req, res) => {
                             const rev = resItem.value;
                             const addr = rev.address || {};
                             const road = addr.road || addr.pedestrian || addr.street || addr.residential || addr.footway || addr.place || '';
-                            if (road) streetSet.add(cleanStreetName(road));
-                            const landmark = rev.name || addr.building || addr.tourism || addr.amenity || addr.office || addr.historic || addr.quarter || addr.suburb || '';
-                            if (landmark && landmark.toUpperCase() !== effectivePc) {
-                                streetSet.add(cleanStreetName(landmark));
+                            if (road) {
+                                const cleanRoad = cleanStreetName(road);
+                                if (cleanRoad && !seenLower.has(cleanRoad.toLowerCase())) {
+                                    seenLower.add(cleanRoad.toLowerCase());
+                                    streetSet.add(cleanRoad);
+                                }
                             }
                             if (!town) {
                                 town = addr.city || addr.town || addr.village || addr.city_district || addr.suburb || addr.county || '';
@@ -660,15 +754,13 @@ const getStreets = async (req, res) => {
 
         let filteredStreets = Array.from(streetSet).filter(Boolean);
 
-        // HIDE_UNVERIFIED_STREETS configuration switch (default: true)
-        // If enabled and verified street precomputations exist (sector_streets or street_verification),
-        // filter out unverified streets so customers only see validated thoroughfares on the map.
+        // Verified street filter (sector_streets / street_verification) ONLY runs for Premium tier
+        // because those collections were verified from RM streets.
         const hideUnverified = process.env.HIDE_UNVERIFIED_STREETS !== 'false';
-        if (hideUnverified && filteredStreets.length > 0) {
+        if (addressTier === 'premium' && hideUnverified && filteredStreets.length > 0) {
             try {
                 const outcodePart = effectivePc.split(' ')[0].toUpperCase();
-                // 1. Check primary sector_streets collection
-                const verColl = db.collection('sector_streets');
+                const verColl = getRmCollection(db, 'sector_streets', addressTier);
                 const verifiedDocs = await verColl.find({
                     outcode: outcodePart,
                     $or: [{ verified: true }, { unverifiedAllowed: true }]
@@ -683,8 +775,7 @@ const getStreets = async (req, res) => {
                         filteredStreets = matched;
                     }
                 } else {
-                    // 2. Check pilot street_verification collection as fallback
-                    const pilotVerColl = db.collection('street_verification');
+                    const pilotVerColl = getRmCollection(db, 'street_verification', addressTier);
                     const pilotDocs = await pilotVerColl.find({
                         outcode: outcodePart,
                         found: true
@@ -717,12 +808,13 @@ const getStreets = async (req, res) => {
                 : null,
             preselect: uniqueStreets.length === 1,
             manualEntry: uniqueStreets.length === 0,
-            centroid: centroid ? { lat: centroid.lat, lon: centroid.lon } : null
+            centroid: centroid ? { lat: centroid.lat, lon: centroid.lon } : null,
+            addressTier
         };
 
         if (uniqueStreets.length > 0) {
-            streetCache.set(pc, payload);
-            if (effectivePc !== pc) streetCache.set(effectivePc, payload);
+            streetCache.set(tierCacheKey, payload);
+            if (effectivePc !== pc) streetCache.set(`${addressTier}:${effectivePc}`, payload);
         }
 
         return res.json(payload);
@@ -737,95 +829,133 @@ const getStreets = async (req, res) => {
 // ============================================================================
 const validateAddress = async (req, res) => {
     try {
+        const { addressTier, isAdmin } = await resolveRequestAddressTier(req);
         const { postcode: rawPc, street: rawStreet, number: rawNumber, name: rawName, unit: rawUnit } = req.body || {};
         let pc = normalizePostcode(rawPc);
         const street = cleanStreetName(rawStreet);
         const typedNumber = sanitizeInput(rawNumber);
-        const typedName = sanitizeInput(rawName);
-        const typedUnit = sanitizeInput(rawUnit);
+        const typedName = sanitizeInput(rawName, 60);
+        const typedUnit = sanitizeInput(rawUnit, 80)
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean)
+            .join(', ');
 
         if (!pc || !street) {
             return res.status(400).json({ error: 'Postcode and street are required for validation' });
         }
 
-        // Rate-limiting number probing on a single street (max 30 probes per min per IP/user)
-        const probeKey = `${req.ip}_${pc}_${street}`;
-        const probeCount = (probeTracker.get(probeKey) || 0) + 1;
-        probeTracker.set(probeKey, probeCount);
+        // Strict anti-scraping & enumeration rate limits (Admin bypasses cleanly)
+        if (!isAdmin) {
+            const actorId = String(req.user?.id || req.user?._id || req.ip);
+            const userKey = `val_user_${actorId}`;
+            const userCount = (userValidateTracker.get(userKey) || 0) + 1;
+            userValidateTracker.set(userKey, userCount);
+            if (userCount > 30) {
+                logger.warn(`[Anti-Scrape] User ${actorId} exceeded global validation cap (${userCount}/min)`);
+                return res.status(429).json({
+                    error: 'Too many address validation requests. Please wait a minute before trying again.'
+                });
+            }
 
-        if (probeCount > 30) {
-            logger.warn(`[Suspicious Probe] Excessive number probes on ${pc} ${street} from ${req.ip}`);
-            return res.status(429).json({
-                error: 'Too many validation requests for this street. Please try again shortly.'
-            });
-        }
-
-        const db = req.app.locals.db || mongoose.connection.db;
-        const coll = db.collection('address_master_merged');
-
-        const isFull = /^[A-Z]{1,2}[0-9][A-Z0-9]?\s+[0-9][A-Z]{2}$/i.test(pc);
-        let rows = [];
-
-        if (isFull) {
-            rows = await coll.find({ postcode: pc })
-                .project({ address: 1, district: 1, street: 1, postcode: 1 })
-                .toArray();
-        } else {
-            const rangePrefix = pc.includes(' ') ? pc : `${pc} `;
-            rows = await coll.find({
-                postcode: { $gte: rangePrefix, $lt: `${rangePrefix}\uffff` }
-            })
-                .project({ address: 1, district: 1, street: 1, postcode: 1 })
-                .limit(2500)
-                .toArray();
-
-            if (rows.length === 0 && /^([A-Z]{1,2}[0-9])\s+([0-9])$/i.test(pc)) {
-                const collapsed = pc.replace(/\s+/g, '');
-                const collapsedPrefix = `${collapsed} `;
-                rows = await coll.find({
-                    postcode: { $gte: collapsedPrefix, $lt: `${collapsedPrefix}\uffff` }
-                })
-                    .project({ address: 1, district: 1, street: 1, postcode: 1 })
-                    .limit(2500)
-                    .toArray();
-                if (rows.length > 0) pc = collapsed;
+            const probeKey = `${actorId}_${pc}_${street}`;
+            const probeCount = (probeTracker.get(probeKey) || 0) + 1;
+            probeTracker.set(probeKey, probeCount);
+            if (probeCount > 15) {
+                logger.warn(`[Suspicious Probe] Excessive number probes on ${pc} ${street} by ${actorId}`);
+                return res.status(429).json({
+                    error: 'Too many validation requests for this street. Please try again shortly.'
+                });
             }
         }
 
-        let town = rows[0]?.district || '';
-        if (!town && streetCache.has(pc)) {
-            town = streetCache.get(pc)?.town || '';
-        }
+        const db = req.app.locals.db || mongoose.connection.db;
+        const isFull = /^[A-Z]{1,2}[0-9][A-Z0-9]?\s+[0-9][A-Z]{2}$/i.test(pc);
 
-        // Match in-memory
+        let town = '';
         let matchedBuilding = null;
         let matchedRangeLabel = null;
         let matchedRowPostcode = null;
         let isMatched = false;
-
+        let unitHints = [];
         const streetLower = street.toLowerCase();
 
-        for (const row of rows) {
-            const parsed = parseAddressRow(row.address);
-            if (!parsed) continue;
+        if (addressTier === 'premium') {
+            // PREMIUM / ADMIN TIER: RM address_master_merged via data-layer guard
+            const coll = getRmCollection(db, 'address_master_merged', addressTier);
+            let rows = [];
 
-            const candidateStreet = parsed.street || (parsed.premises && parsed.premises.length > 0 ? cleanStreetName(parsed.premises.join(', ')) : null);
-            if (!candidateStreet || candidateStreet.toLowerCase() !== streetLower) continue;
+            if (isFull) {
+                rows = await coll.find({ postcode: pc })
+                    .project({ address: 1, district: 1, street: 1, postcode: 1 })
+                    .maxTimeMS(500)
+                    .toArray();
+            } else {
+                const rangePrefix = pc.includes(' ') ? pc : `${pc} `;
+                rows = await coll.find({
+                    postcode: { $gte: rangePrefix, $lt: `${rangePrefix}\uffff` }
+                })
+                    .project({ address: 1, district: 1, street: 1, postcode: 1 })
+                    .limit(2500)
+                    .maxTimeMS(500)
+                    .toArray();
 
-            if (!matchedRowPostcode && row.postcode) {
-                matchedRowPostcode = row.postcode;
+                if (rows.length === 0 && /^([A-Z]{1,2}[0-9])\s+([0-9])$/i.test(pc)) {
+                    const collapsed = pc.replace(/\s+/g, '');
+                    const collapsedPrefix = `${collapsed} `;
+                    rows = await coll.find({
+                        postcode: { $gte: collapsedPrefix, $lt: `${collapsedPrefix}\uffff` }
+                    })
+                        .project({ address: 1, district: 1, street: 1, postcode: 1 })
+                        .limit(2500)
+                        .maxTimeMS(500)
+                        .toArray();
+                    if (rows.length > 0) pc = collapsed;
+                }
             }
 
-            // Check house number match
-            if (typedNumber) {
-                const parsedNum = parsed.numberPart || '';
-                if (parsedNum) {
-                    const rangeMatch = parsedNum.match(/^(\d+)-(\d+)$/);
-                    if (rangeMatch) {
-                        const low = parseInt(rangeMatch[1], 10);
-                        const high = parseInt(rangeMatch[2], 10);
-                        const n = parseInt(typedNumber, 10);
-                        if (!isNaN(n) && n >= low && n <= high) {
+            town = rows[0]?.district || '';
+            if (!town && streetCache.has(`premium:${pc}`)) {
+                town = streetCache.get(`premium:${pc}`)?.town || '';
+            }
+
+            for (const row of rows) {
+                const parsed = parseAddressRow(row.address);
+                if (!parsed) continue;
+
+                const candidateStreet = parsed.street || (parsed.premises && parsed.premises.length > 0 ? cleanStreetName(parsed.premises.join(', ')) : null);
+                if (!candidateStreet || candidateStreet.toLowerCase() !== streetLower) continue;
+
+                if (!matchedRowPostcode && row.postcode) {
+                    matchedRowPostcode = row.postcode;
+                }
+
+                if (typedNumber) {
+                    const parsedNum = parsed.numberPart || '';
+                    if (parsedNum) {
+                        const rangeMatch = parsedNum.match(/^(\d+)-(\d+)$/);
+                        if (rangeMatch) {
+                            const low = parseInt(rangeMatch[1], 10);
+                            const high = parseInt(rangeMatch[2], 10);
+                            const n = parseInt(typedNumber, 10);
+                            if (!isNaN(n) && n >= low && n <= high) {
+                                isMatched = true;
+                                matchedRangeLabel = parsedNum;
+                                if (row.postcode) matchedRowPostcode = row.postcode;
+                                if (parsed.street && parsed.premises && parsed.premises.length > 0) {
+                                    matchedBuilding = parsed.premises.join(', ');
+                                }
+                                break;
+                            }
+                        } else if (parsedNum.toLowerCase() === typedNumber.toLowerCase()) {
+                            isMatched = true;
+                            matchedRangeLabel = parsedNum;
+                            if (row.postcode) matchedRowPostcode = row.postcode;
+                            if (parsed.street && parsed.premises && parsed.premises.length > 0) {
+                                matchedBuilding = parsed.premises.join(', ');
+                            }
+                            break;
+                        } else if (/^\d+$/.test(typedNumber) && parsedNum.toLowerCase().startsWith(typedNumber.toLowerCase())) {
                             isMatched = true;
                             matchedRangeLabel = parsedNum;
                             if (row.postcode) matchedRowPostcode = row.postcode;
@@ -834,65 +964,85 @@ const validateAddress = async (req, res) => {
                             }
                             break;
                         }
-                    } else if (parsedNum.toLowerCase() === typedNumber.toLowerCase()) {
+                    }
+                }
+
+                if (typedName && parsed.premises && parsed.premises.length > 0) {
+                    const rowPremises = parsed.premises.join(' ').toLowerCase();
+                    if (rowPremises === typedName.toLowerCase() || rowPremises.includes(typedName.toLowerCase())) {
                         isMatched = true;
-                        matchedRangeLabel = parsedNum;
                         if (row.postcode) matchedRowPostcode = row.postcode;
-                        if (parsed.street && parsed.premises && parsed.premises.length > 0) {
+                        if (parsed.street) {
                             matchedBuilding = parsed.premises.join(', ');
                         }
-                        break;
-                    } else if (/^\d+$/.test(typedNumber) && parsedNum.toLowerCase().startsWith(typedNumber.toLowerCase())) {
-                        isMatched = true;
-                        matchedRangeLabel = parsedNum;
-                        if (row.postcode) matchedRowPostcode = row.postcode;
-                        if (parsed.street && parsed.premises && parsed.premises.length > 0) {
-                            matchedBuilding = parsed.premises.join(', ');
-                        }
+                        if (parsed.numberPart) matchedRangeLabel = parsed.numberPart;
                         break;
                     }
                 }
             }
 
-            // Check house/building name match
-            if (typedName && parsed.premises && parsed.premises.length > 0) {
-                const rowPremises = parsed.premises.join(' ').toLowerCase();
-                if (rowPremises === typedName.toLowerCase() || rowPremises.includes(typedName.toLowerCase())) {
-                    isMatched = true;
-                    if (row.postcode) matchedRowPostcode = row.postcode;
-                    if (parsed.street) {
-                        matchedBuilding = parsed.premises.join(', ');
-                    }
-                    if (parsed.numberPart) matchedRangeLabel = parsed.numberPart;
-                    break;
+            unitHints = detectUnitHints(rows, streetLower, typedNumber, typedName);
+        } else {
+            // BASIC TIER (OSM + HM Land Registry prop_price OGL only — ZERO RM DB reads)
+            // Accepts typed door number as unverified (never gates/rejects when OSM lacks door-level coverage)
+            const propColl = db.collection('prop_price');
+            const propQuery = isFull
+                ? { postcode: pc }
+                : { postcode: { $gte: pc.includes(' ') ? pc : `${pc} `, $lt: `${pc.includes(' ') ? pc : `${pc} `}\uffff` } };
+
+            const propRows = await propColl.find(propQuery)
+                .project({ saon: 1, paon: 1, street: 1, town: 1, district: 1, postcode: 1, _id: 0 })
+                .limit(500)
+                .maxTimeMS(400)
+                .toArray()
+                .catch(() => []);
+
+            if (propRows.length > 0) {
+                const matchedStreetRow = propRows.find(r => (r.street || '').trim().toLowerCase() === streetLower) || propRows[0];
+                town = titleCaseStreet(matchedStreetRow.town || matchedStreetRow.district || '');
+                if (!isFull && matchedStreetRow.postcode) {
+                    matchedRowPostcode = matchedStreetRow.postcode;
                 }
             }
+            if (!town && streetCache.has(`basic:${pc}`)) {
+                town = streetCache.get(`basic:${pc}`)?.town || '';
+            }
+
+            unitHints = detectUnitHintsFromPropPrice(propRows, streetLower, typedNumber, typedName);
         }
 
         const finalPostcode = (!isFull && matchedRowPostcode) ? matchedRowPostcode : pc;
 
-        // Detect structural unit hints (up to 3 labels in fixed order: Floor/Level, Block, Flat, Apartment, Suite, Unit, Room, Studio)
-        const unitHints = detectUnitHints(rows, streetLower, typedNumber, typedName);
-
         // Final address assembly (fixed order: unit, building name, number and street, town, postcode)
-        const line1Parts = [];
-        if (typedUnit) line1Parts.push(typedUnit);
+        // Split/filter empty segments so double commas (,,) can never appear
+        const rawLine1Parts = [];
+        if (typedUnit) rawLine1Parts.push(typedUnit);
         if (matchedBuilding) {
-            line1Parts.push(matchedBuilding);
+            rawLine1Parts.push(matchedBuilding);
         } else if (typedName && !typedNumber) {
-            line1Parts.push(typedName);
+            rawLine1Parts.push(typedName);
         }
 
         const streetLine = typedNumber ? `${typedNumber} ${street}` : street;
-        line1Parts.push(streetLine);
+        rawLine1Parts.push(streetLine);
+
+        const line1Parts = rawLine1Parts
+            .flatMap(p => String(p || '').split(','))
+            .map(s => s.trim())
+            .filter(Boolean);
+        const formattedLine1 = line1Parts.join(', ');
+        const formattedParts = [formattedLine1, town, finalPostcode]
+            .flatMap(p => String(p || '').split(','))
+            .map(s => s.trim())
+            .filter(Boolean);
 
         const formattedAddress = {
-            line1: line1Parts.join(', '),
+            line1: formattedLine1,
             line2: '',
             locality: '',
             town,
             postcode: finalPostcode,
-            formatted: [line1Parts.join(', '), town, finalPostcode].filter(Boolean).join(', ')
+            formatted: formattedParts.join(', ')
         };
 
         // Track userEntered fields
@@ -909,8 +1059,10 @@ const validateAddress = async (req, res) => {
             unit: false
         };
 
-        // Record search session in usage
-        await recordUsage(req.user, 'rm_validate', `${finalPostcode} ${street}`);
+        // Record search session in usage if not already handled by searchSessionLimiter
+        if (!req.searchUsage) {
+            await recordUsage(req.user, 'rm_validate', `${finalPostcode} ${street}`);
+        }
 
         return res.json({
             status: isMatched ? 'matched' : 'street_confirmed',
@@ -920,7 +1072,8 @@ const validateAddress = async (req, res) => {
             userEntered,
             unitHints,
             buildingName: matchedBuilding || null,
-            rangeLabel: matchedRangeLabel || null
+            rangeLabel: matchedRangeLabel || null,
+            addressTier
         });
     } catch (err) {
         logger.error(`validateAddress error: ${err.message}`);
@@ -939,9 +1092,9 @@ const locateAddressHandler = async (req, res) => {
             return res.status(400).json({ error: 'Valid postcode is required for geocoding' });
         }
 
-        const street = sanitizeInput(rawStreet);
-        const number = sanitizeInput(rawNumber);
-        const unit = sanitizeInput(rawUnit);
+        const street = sanitizeInput(rawStreet, 80);
+        const number = sanitizeInput(rawNumber, 30);
+        const unit = sanitizeInput(rawUnit, 80);
 
         const result = await locateAddress({ postcode: pc, street, number, unit });
         return res.json(result);
@@ -952,10 +1105,335 @@ const locateAddressHandler = async (req, res) => {
 };
 
 // ============================================================================
-// 4. GET /api/rm/business?area=&q=
+// 3c. POST /api/rm/inside-lookup (Phase 2: Manual Door Number -> Inside-Level Hints + Non-PAF Companies)
+// ============================================================================
+function classifyInsideHint(rawText) {
+    const t = String(rawText || '').trim().replace(/\s+/g, ' ');
+    if (!t || t.length > 45) return null;
+    const clean = titleCaseStreet(t);
+    if (/\b(?:floor|level|basement|mezzanine|penthouse|ground)\b/i.test(clean)) {
+        return { category: 'Floor/Level', value: clean };
+    }
+    if (/\b(?:flat|apartment|apt)\b/i.test(clean)) {
+        return { category: 'Flat', value: clean };
+    }
+    if (/\b(?:room|suite|unit|studio|block|office)\b/i.test(clean)) {
+        return { category: 'Unit/Suite/Room', value: clean };
+    }
+    // Plain alphanumeric SAON (e.g. "1A", "2B") from Land Registry prop_price
+    if (/^[a-z0-9][a-z0-9\s\/-]{0,12}$/i.test(t)) {
+        return { category: 'Flat', value: clean };
+    }
+    return null;
+}
+
+function extractInlineInsideHints(addressLine) {
+    if (!addressLine || typeof addressLine !== 'string') return [];
+    const parts = addressLine.split(',').map(p => p.trim()).filter(Boolean);
+    const found = [];
+    for (const part of parts) {
+        if (/\b(?:flat|apartment|apt|floor|level|basement|mezzanine|suite|unit|room|studio|block|office)\b/i.test(part)
+            && !hasThoroughfareEnding(part)) {
+            const c = classifyInsideHint(part);
+            if (c) found.push(c);
+        }
+    }
+    return found;
+}
+
+function normalizeStreetKey(s) {
+    return String(s || '')
+        .toLowerCase()
+        .replace(/['’`.,-]/g, ' ')
+        .replace(/\bst\b/g, 'saint')
+        .replace(/\brd\b/g, 'road')
+        .replace(/\bave\b/g, 'avenue')
+        .replace(/\bln\b/g, 'lane')
+        .replace(/\bdr\b/g, 'drive')
+        .replace(/\bct\b/g, 'court')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function matchesDoorToken(text, typedNumber, typedName) {
+    if (!text) return false;
+    const lower = String(text).trim().toLowerCase();
+    if (typedNumber) {
+        const numLower = typedNumber.toLowerCase();
+        // Exact token match (e.g. "10" matches "10", "10 High St", "10a", "8-12")
+        if (lower === numLower) return true;
+        const escNum = numLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`(?:^|[\\s,])${escNum}(?:[\\s,a-z]|$)`, 'i').test(lower)) return true;
+        const rangeMatch = lower.match(/\b(\d+)\s*-\s*(\d+)\b/);
+        if (rangeMatch && /^\d+$/.test(numLower)) {
+            const n = parseInt(numLower, 10);
+            if (n >= parseInt(rangeMatch[1], 10) && n <= parseInt(rangeMatch[2], 10)) return true;
+        }
+    }
+    if (typedName) {
+        const nameLower = typedName.toLowerCase();
+        if (lower.includes(nameLower)) return true;
+    }
+    return false;
+}
+
+const insideLookup = async (req, res) => {
+    try {
+        const { addressTier, isAdmin } = await resolveRequestAddressTier(req);
+        const { postcode: rawPc, street: rawStreet, number: rawNumber, name: rawName } = req.body || {};
+        const pc = normalizePostcode(rawPc);
+        const street = cleanStreetName(rawStreet);
+        const typedNumber = sanitizeInput(rawNumber, 20);
+        const typedName = sanitizeInput(rawName, 40);
+
+        const hasDoorId = Boolean(typedNumber || typedName);
+
+        // Require at least a postcode (and either a full postcode or street/door)
+        if (!pc) {
+            return res.json({
+                insideOptions: {},
+                companies: [],
+                skipped: true,
+                addressTier
+            });
+        }
+
+        const isFull = /^[A-Z]{1,2}[0-9][A-Z0-9]?\s+[0-9][A-Z]{2}$/i.test(pc);
+        if (!isFull && !street && !hasDoorId) {
+            return res.json({
+                insideOptions: {},
+                companies: [],
+                skipped: true,
+                addressTier
+            });
+        }
+
+        // Strict per-user anti-scraping rate limit (Admin bypasses cleanly)
+        if (!isAdmin) {
+            const actorId = String(req.user?.id || req.user?._id || req.ip);
+            const cnt = (userInsideLookupTracker.get(actorId) || 0) + 1;
+            userInsideLookupTracker.set(actorId, cnt);
+            if (cnt > 25) {
+                logger.warn(`[Anti-Scrape] User ${actorId} exceeded inside-lookup cap (${cnt}/min)`);
+                return res.status(429).json({
+                    error: 'Too many sub-building lookups. Please wait a minute before trying again.',
+                    insideOptions: {},
+                    companies: []
+                });
+            }
+        }
+
+        const db = req.app.locals.db || mongoose.connection.db;
+        const streetNorm = normalizeStreetKey(street);
+        const pcFilter = isFull
+            ? pc
+            : { $gte: pc.includes(' ') ? pc : `${pc} `, $lt: `${pc.includes(' ') ? pc : `${pc} `}\uffff` };
+
+        // Query ONLY clean non-PAF internal collections in parallel (strictly capped + maxTimeMS)
+        // Only query prop_price inside-level hints once the user enters a door number/building name
+        const [propRows, chRows, scrapeRows, thompsonRows] = await Promise.all([
+            // 1. HM Land Registry prop_price (OGL — structured SAON/PAON, best inside-level source)
+            (hasDoorId && street)
+                ? db.collection('prop_price').find({ postcode: pcFilter })
+                    .project({ saon: 1, paon: 1, street: 1, town: 1, postcode: 1, _id: 0 })
+                    .limit(400)
+                    .maxTimeMS(400)
+                    .toArray()
+                    .catch(() => [])
+                : Promise.resolve([]),
+
+            // 2. Companies House (OGL — full registered company listings)
+            db.collection('company_house').find({
+                'RegAddress.PostCode': pcFilter,
+                CompanyStatus: 'Active'
+            })
+                .project({
+                    CompanyName: 1,
+                    CompanyNumber: 1,
+                    'RegAddress.AddressLine1': 1,
+                    'RegAddress.AddressLine2': 1,
+                    'RegAddress.PostTown': 1,
+                    'RegAddress.PostCode': 1,
+                    companies_at_postcode: 1,
+                    _id: 0
+                })
+                .limit(80)
+                .maxTimeMS(400)
+                .toArray()
+                .catch(() => []),
+
+            // 3. Social Scrapes (Our scraped UK websites at this postcode)
+            isFull
+                ? db.collection('socialscrapes').find({
+                    postcode: pc,
+                    is_blacklisted: { $ne: true }
+                })
+                    .project({ url: 1, title: 1, postcode: 1, phone: 1, email: 1, date: 1, _id: 0 })
+                    .limit(25)
+                    .maxTimeMS(400)
+                    .toArray()
+                    .catch(() => [])
+                : Promise.resolve([]),
+
+            // 4. Thompson Public Directory
+            isFull
+                ? db.collection('thompson_import').find({
+                    postcode: pc,
+                    is_blacklisted: { $ne: true }
+                })
+                    .project({ company_name: 1, postcode: 1, address_lines: 1, phone: 1, url: 1, _id: 0 })
+                    .limit(25)
+                    .maxTimeMS(400)
+                    .toArray()
+                    .catch(() => [])
+                : Promise.resolve([])
+        ]);
+
+        // 1. Collect inside-level hints grouped by category (Flat, Floor/Level, Unit/Suite/Room)
+        const buckets = {
+            'Flat': new Map(),
+            'Floor/Level': new Map(),
+            'Unit/Suite/Room': new Map()
+        };
+
+        const addHint = (h) => {
+            if (!h || !buckets[h.category]) return;
+            const key = h.value.toLowerCase();
+            if (!buckets[h.category].has(key)) {
+                buckets[h.category].set(key, h.value);
+            }
+        };
+
+        // Primary source: Land Registry prop_price structured SAON/PAON (handles punctuation differences & swapped PAON/SAON)
+        for (const pr of propRows) {
+            const rStreetNorm = normalizeStreetKey(pr.street);
+            if (rStreetNorm && streetNorm && rStreetNorm !== streetNorm) continue;
+            if (matchesDoorToken(pr.paon, typedNumber, typedName)) {
+                if (pr.saon && pr.saon.trim()) {
+                    addHint(classifyInsideHint(pr.saon));
+                }
+            } else if (matchesDoorToken(pr.saon, typedNumber, typedName)) {
+                if (pr.paon && pr.paon.trim()) {
+                    addHint(classifyInsideHint(pr.paon));
+                }
+            }
+        }
+
+        // 2. Collect non-PAF companies/businesses at this building (or postcode) + secondary CH inside hints
+        const companies = [];
+        const seenCompany = new Set();
+
+        for (const ch of chRows) {
+            const name = (ch.CompanyName || '').trim();
+            if (!name) continue;
+            const reg = ch.RegAddress || {};
+            const line1 = reg.AddressLine1 || '';
+            const line2 = reg.AddressLine2 || '';
+            const fullLine = [line1, line2].filter(Boolean).join(', ');
+            const isDoorMatch = hasDoorId ? matchesDoorToken(fullLine, typedNumber, typedName) : false;
+
+            // Secondary inside-level hints from Companies House rows matching this door
+            if (isDoorMatch) {
+                for (const h of extractInlineInsideHints(fullLine)) {
+                    addHint(h);
+                }
+            }
+
+            // Include Companies House matches at this door, postcode, or street when browsing postcode/street
+            const isStreetMatch = Boolean(streetNorm && normalizeStreetKey(fullLine).includes(streetNorm));
+            if (isDoorMatch || isFull || isStreetMatch) {
+                const key = `${name.toLowerCase()}_${reg.PostCode || pc}`;
+                if (!seenCompany.has(key)) {
+                    seenCompany.add(key);
+                    companies.push({
+                        name,
+                        companyNumber: ch.CompanyNumber || null,
+                        address: fullLine,
+                        town: reg.PostTown || '',
+                        postcode: reg.PostCode || pc,
+                        companiesAtPostcode: typeof ch.companies_at_postcode === 'number' ? ch.companies_at_postcode : null,
+                        doorMatch: isDoorMatch,
+                        source: 'Companies House'
+                    });
+                }
+            }
+        }
+
+        for (const sc of scrapeRows) {
+            const domain = (sc.url || '').replace(/^https?:\/\//i, '').replace(/^www\./i, '').trim();
+            if (!domain) continue;
+            const displayName = (sc.title && sc.title.trim().length >= 3 && sc.title.trim().length <= 80)
+                ? sc.title.trim()
+                : domain;
+            const key = `sc_${domain.toLowerCase()}`;
+            if (!seenCompany.has(key)) {
+                seenCompany.add(key);
+                companies.push({
+                    name: displayName,
+                    url: domain,
+                    phone: Array.isArray(sc.phone) && sc.phone[0]?.number ? sc.phone[0].number : null,
+                    email: sc.email || null,
+                    postcode: sc.postcode || pc,
+                    doorMatch: false,
+                    source: 'Social Scrapes'
+                });
+            }
+        }
+
+        for (const th of thompsonRows) {
+            const name = (th.company_name || '').trim();
+            if (!name) continue;
+            const addr = Array.isArray(th.address_lines) ? th.address_lines.join(', ') : '';
+            const isDoorMatch = matchesDoorToken(addr, typedNumber, typedName);
+            const key = `${name.toLowerCase()}_${th.postcode || pc}`;
+            if (!seenCompany.has(key)) {
+                seenCompany.add(key);
+                companies.push({
+                    name,
+                    address: addr,
+                    url: th.url ? th.url.replace(/^https?:\/\//i, '').replace(/^www\./i, '').trim() : null,
+                    phone: Array.isArray(th.phone) && th.phone[0]?.number ? th.phone[0].number : null,
+                    postcode: th.postcode || pc,
+                    doorMatch: isDoorMatch,
+                    source: 'Public Directory'
+                });
+            }
+        }
+
+        // Prioritize exact door-level company matches first, cap at 30
+        companies.sort((a, b) => {
+            if (a.doorMatch && !b.doorMatch) return -1;
+            if (!a.doorMatch && b.doorMatch) return 1;
+            return a.name.localeCompare(b.name);
+        });
+
+        const insideOptions = {};
+        for (const [cat, mapVal] of Object.entries(buckets)) {
+            if (mapVal.size > 0) {
+                insideOptions[cat] = Array.from(mapVal.values())
+                    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+                    .slice(0, 150);
+            }
+        }
+
+        return res.json({
+            insideOptions,
+            companies: companies.slice(0, 30),
+            totalCompanies: companies.length,
+            addressTier
+        });
+    } catch (err) {
+        logger.error(`insideLookup error: ${err.message}`);
+        return res.status(500).json({ error: 'Inside-level lookup failed', insideOptions: {}, companies: [] });
+    }
+};
+
+// ============================================================================
+// 4. GET /api/rm/business?area=&q= (Hybrid: OSM/Our Non-PAF DBs; RM only on Premium)
 // ============================================================================
 const findBusiness = async (req, res) => {
     try {
+        const { addressTier } = await resolveRequestAddressTier(req);
         const areaRaw = (req.query.area || '').trim().toUpperCase();
         const qRaw = (req.query.q || '').trim();
 
@@ -976,65 +1454,108 @@ const findBusiness = async (req, res) => {
         }
 
         const db = req.app.locals.db || mongoose.connection.db;
-        const dictColl = db.collection('search_dictionary');
         const chColl = db.collection('company_house');
 
         const cleanQ = significantWords.join(' ');
         const regexTerm = new RegExp('(^|\\s)' + cleanQ.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+        const looseRegex = new RegExp(cleanQ.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
 
-        // Check if area is postcode area (e.g. HU) or town (e.g. HULL)
+        // Check if area is postcode area/outcode (e.g. HU, DN41, SW1A) or town (e.g. HULL, GRIMSBY)
         const isPostcodeArea = /^[A-Z]{1,2}$/.test(areaRaw);
+        const isPostcodePrefix = isPostcodeArea || /^[A-Z]{1,2}[0-9][A-Z0-9]?$/.test(areaRaw);
+        const pcRangeCond = isPostcodeArea
+            ? { $gte: `${areaRaw}0`, $lt: `${areaRaw}9\uffff` }
+            : { $gte: areaRaw, $lt: `${areaRaw}\uffff` };
 
-        // 1. Query search_dictionary for premises
-        const premisesQuery = {
-            type: 'premises',
-            ...(isPostcodeArea
-                ? { postcodes: { $regex: `^${areaRaw}[0-9]` } }
-                : { town: areaRaw }),
-            $or: [
-                { key: { $regex: `^${cleanQ}`, $options: 'i' } },
-                { tokens: { $in: significantWords } },
-                { display: regexTerm }
-            ]
-        };
-
-        const [premisesRows, chRows] = await Promise.all([
-            dictColl.find(premisesQuery).limit(50).project({
+        // 1. Query RM search_dictionary ONLY for Premium / Admin tier via data-layer guard
+        const premisesPromise = addressTier === 'premium'
+            ? getRmCollection(db, 'search_dictionary', addressTier).find({
+                type: 'premises',
+                ...(isPostcodePrefix
+                    ? { postcodes: isPostcodeArea ? { $regex: `^${areaRaw}[0-9]` } : { $gte: areaRaw, $lt: `${areaRaw}\uffff` } }
+                    : { town: areaRaw }),
+                $or: [
+                    { key: { $regex: `^${cleanQ}`, $options: 'i' } },
+                    { tokens: { $in: significantWords } },
+                    { display: regexTerm }
+                ]
+            }).limit(50).maxTimeMS(600).project({
                 display: 1, street: 1, town: 1, postcodes: 1, _id: 0
-            }).toArray().catch(() => []),
-
-            chColl.find({
-                CompanyStatus: 'Active',
-                CompanyName: {
-                    $regex: regexTerm,
-                    $not: /^[^a-zA-Z0-9]/
-                },
-                ...(isPostcodeArea
-                    ? { 'RegAddress.PostCode': { $regex: `^${areaRaw}[0-9]`, $options: 'i' } }
-                    : { 'RegAddress.PostTown': new RegExp(`^${areaRaw}$`, 'i') })
-            }).limit(50).project({
-                CompanyName: 1,
-                CompanyNumber: 1,
-                'RegAddress.AddressLine1': 1,
-                'RegAddress.PostTown': 1,
-                'RegAddress.PostCode': 1,
-                _id: 0
             }).toArray().catch(() => [])
+            : Promise.resolve([]);
+
+        // 2. Query Companies House (non-PAF OGL)
+        const chPromise = chColl.find({
+            CompanyStatus: 'Active',
+            CompanyName: {
+                $regex: regexTerm,
+                $not: /^[^a-zA-Z0-9]/
+            },
+            ...(isPostcodePrefix
+                ? { 'RegAddress.PostCode': pcRangeCond }
+                : { 'RegAddress.PostTown': areaRaw })
+        }).limit(50).maxTimeMS(600).project({
+            CompanyName: 1,
+            CompanyNumber: 1,
+            'RegAddress.AddressLine1': 1,
+            'RegAddress.PostTown': 1,
+            'RegAddress.PostCode': 1,
+            companies_at_postcode: 1,
+            _id: 0
+        }).toArray().catch(() => []);
+
+        // 3. Query Social Scrapes (our scraped UK websites — indexed by postcode prefix when postcode area/outcode supplied)
+        const scrapesPromise = isPostcodePrefix
+            ? db.collection('socialscrapes').find({
+                postcode: pcRangeCond,
+                is_blacklisted: { $ne: true },
+                $or: [{ title: looseRegex }, { url: looseRegex }]
+            }).limit(25).maxTimeMS(500).project({
+                url: 1, title: 1, postcode: 1, phone: 1, email: 1, _id: 0
+            }).toArray().catch(() => [])
+            : Promise.resolve([]);
+
+        // 4. Query Thompson Public Directory (indexed on company_name & postcode)
+        const thompsonPromise = db.collection('thompson_import').find({
+            is_blacklisted: { $ne: true },
+            company_name: { $regex: regexTerm },
+            ...(isPostcodePrefix
+                ? { postcode: pcRangeCond }
+                : { address_lines: { $regex: new RegExp(areaRaw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') } })
+        }).limit(25).maxTimeMS(500).project({
+            company_name: 1, postcode: 1, address_lines: 1, phone: 1, url: 1, _id: 0
+        }).toArray().catch(() => []);
+
+        // 5. Query Botsol Public Directory (indexed on company_name + postcode)
+        const botsolPromise = isPostcodePrefix
+            ? db.collection('botsol').find({
+                is_blacklisted: { $ne: true },
+                postcode: pcRangeCond,
+                company_name: { $regex: regexTerm }
+            }).limit(20).maxTimeMS(500).project({
+                company_name: 1, postcode: 1, address: 1, phone: 1, url: 1, _id: 0
+            }).toArray().catch(() => [])
+            : Promise.resolve([]);
+
+        const [premisesRows, chRows, scrapeRows, thompsonRows, botsolRows] = await Promise.all([
+            premisesPromise,
+            chPromise,
+            scrapesPromise,
+            thompsonPromise,
+            botsolPromise
         ]);
 
         const combined = [];
         const seen = new Set();
 
-        // Format premises docs
+        // Format RM premises docs (only populated for Premium/Admin tier)
         for (const p of premisesRows) {
             const name = (p.street || p.display || '').split(',')[0].trim();
             if (!name || name.length < 3) continue;
 
             const nameLower = name.toLowerCase();
-            // Drop house-style names
             if (HOUSE_STYLE_SUFFIXES.some(s => nameLower.endsWith(s))) continue;
 
-            const street = p.town ? `${p.town}` : '';
             const pc = p.postcodes?.[0] || '';
             const key = `${name.toLowerCase()}_${pc}`;
 
@@ -1050,7 +1571,7 @@ const findBusiness = async (req, res) => {
             }
         }
 
-        // Format CH docs (nested RegAddress in company_house collection)
+        // Format CH docs (nested RegAddress in company_house collection — non-PAF OGL)
         for (const ch of chRows) {
             const name = ch.CompanyName || '';
             if (!name || /^[^a-zA-Z0-9]/.test(name)) continue;
@@ -1060,12 +1581,79 @@ const findBusiness = async (req, res) => {
 
             if (!seen.has(key)) {
                 seen.add(key);
+                const countAtPc = typeof ch.companies_at_postcode === 'number' ? ch.companies_at_postcode : null;
                 combined.push({
                     name,
+                    companyNumber: ch.CompanyNumber || null,
                     street: regAddr.AddressLine1 || ch['RegAddress.AddressLine1'] || '',
                     postcode: pc,
                     town: regAddr.PostTown || ch['RegAddress.PostTown'] || areaRaw,
+                    companiesAtPostcode: countAtPc,
+                    companies_at_postcode: countAtPc,
                     source: 'Companies House'
+                });
+            }
+        }
+
+        // Format Social Scrapes docs (non-PAF scraped UK sites)
+        for (const sc of scrapeRows) {
+            const domain = (sc.url || '').replace(/^https?:\/\//i, '').replace(/^www\./i, '').trim();
+            const name = (sc.title && sc.title.trim().length >= 3 && sc.title.trim().length <= 80)
+                ? sc.title.trim()
+                : domain;
+            if (!name) continue;
+            const pc = sc.postcode || '';
+            const key = `${name.toLowerCase()}_${pc}`;
+            if (!seen.has(key)) {
+                seen.add(key);
+                combined.push({
+                    name,
+                    url: domain || null,
+                    phone: Array.isArray(sc.phone) && sc.phone[0]?.number ? sc.phone[0].number : null,
+                    street: domain || '',
+                    postcode: pc,
+                    town: areaRaw,
+                    source: 'Social Scrapes'
+                });
+            }
+        }
+
+        // Format Thompson Public Directory docs
+        for (const th of thompsonRows) {
+            const name = (th.company_name || '').trim();
+            if (!name) continue;
+            const pc = th.postcode || '';
+            const key = `${name.toLowerCase()}_${pc}`;
+            if (!seen.has(key)) {
+                seen.add(key);
+                combined.push({
+                    name,
+                    street: Array.isArray(th.address_lines) ? th.address_lines.join(', ') : '',
+                    postcode: pc,
+                    town: areaRaw,
+                    url: th.url ? th.url.replace(/^https?:\/\//i, '').replace(/^www\./i, '').trim() : null,
+                    phone: Array.isArray(th.phone) && th.phone[0]?.number ? th.phone[0].number : null,
+                    source: 'Public Directory'
+                });
+            }
+        }
+
+        // Format Botsol Public Directory docs
+        for (const bt of botsolRows) {
+            const name = (bt.company_name || '').trim();
+            if (!name) continue;
+            const pc = bt.postcode || '';
+            const key = `${name.toLowerCase()}_${pc}`;
+            if (!seen.has(key)) {
+                seen.add(key);
+                combined.push({
+                    name,
+                    street: bt.address || '',
+                    postcode: pc,
+                    town: areaRaw,
+                    url: bt.url ? bt.url.replace(/^https?:\/\//i, '').replace(/^www\./i, '').trim() : null,
+                    phone: Array.isArray(bt.phone) && bt.phone[0]?.number ? bt.phone[0].number : null,
+                    source: 'Public Directory'
                 });
             }
         }
@@ -1106,11 +1694,13 @@ const findBusiness = async (req, res) => {
 // ============================================================================
 const getAreas = async (req, res) => {
     try {
+        const { addressTier } = await resolveRequestAddressTier(req);
         const qRaw = (req.query.q || '').trim().toUpperCase();
         if (!qRaw || qRaw.length < 2) return res.json([]);
 
-        if (areaCache.has(qRaw)) {
-            return res.json(areaCache.get(qRaw));
+        const cacheKey = `${addressTier}:${qRaw}`;
+        if (areaCache.has(cacheKey)) {
+            return res.json(areaCache.get(cacheKey));
         }
 
         const db = req.app.locals.db || mongoose.connection.db;
@@ -1126,7 +1716,7 @@ const getAreas = async (req, res) => {
             type: 'Town'
         }));
 
-        areaCache.set(qRaw, results);
+        areaCache.set(cacheKey, results);
         return res.json(results);
     } catch (err) {
         logger.error(`getAreas error: ${err.message}`);
@@ -1139,24 +1729,50 @@ const getAreas = async (req, res) => {
 // ============================================================================
 const nominatimSearch = async (req, res) => {
     try {
+        const { addressTier, isAdmin } = await resolveRequestAddressTier(req);
         const { q, street, city, county, state, country, postalcode, limit } = req.query;
         const hasInput = [q, street, city, county, state, postalcode].some(v => v && String(v).trim().length > 0);
         if (!hasInput) {
             return res.json({ results: [] });
         }
 
-        const results = await searchNominatim({
-            q: sanitizeInput(q, 160),
-            street: sanitizeInput(street, 100),
+        // Strict per-user anti-scraping cap on Nominatim (Admin bypasses cleanly)
+        if (!isAdmin) {
+            const actorId = String(req.user?.id || req.user?._id || req.ip);
+            const nomCount = (userNominatimTracker.get(actorId) || 0) + 1;
+            userNominatimTracker.set(actorId, nomCount);
+            if (nomCount > 25) {
+                logger.warn(`[Anti-Scrape] User ${actorId} exceeded Nominatim search cap (${nomCount}/min)`);
+                return res.status(429).json({
+                    error: 'Too many map search requests. Please wait a minute before searching again.',
+                    results: []
+                });
+            }
+        }
+
+        const cleanQ = sanitizeInput(q, 160);
+        const cleanStreet = sanitizeInput(street, 100);
+        const safeLimit = isAdmin ? limit : Math.min(parseInt(limit, 10) || 10, 15);
+
+        const rawResults = await searchNominatim({
+            q: cleanQ,
+            street: cleanStreet,
             city: sanitizeInput(city, 60),
             county: sanitizeInput(county, 60),
             state: sanitizeInput(state, 60),
             country: sanitizeInput(country || 'United Kingdom', 60),
             postalcode: sanitizeInput(postalcode, 20),
-            limit
+            limit: safeLimit
         });
 
-        return res.json({ results });
+        // Strict OSM Door-Level Guard: blocks house/building/house_number lists for Basic tier
+        const results = applyNominatimDoorGuard(rawResults, {
+            q: cleanQ,
+            street: cleanStreet,
+            addressTier
+        });
+
+        return res.json({ results, addressTier });
     } catch (err) {
         logger.error(`nominatimSearch error: ${err.message}`);
         return res.status(500).json({ error: 'Map search failed', results: [] });
@@ -1168,19 +1784,66 @@ const nominatimSearch = async (req, res) => {
 // ============================================================================
 const nominatimReverse = async (req, res) => {
     try {
+        const { addressTier, isAdmin } = await resolveRequestAddressTier(req);
         const lat = parseFloat(req.query.lat);
         const lon = parseFloat(req.query.lon);
-        const zoom = parseInt(req.query.zoom, 10) || 18;
+        const requestedZoom = parseInt(req.query.zoom, 10) || 18;
+        // For Basic tier, cap reverse zoom at 17 (street level) so coordinate sweeps cannot enumerate doors
+        const zoom = addressTier === 'premium' ? requestedZoom : Math.min(requestedZoom, 17);
 
         if (isNaN(lat) || isNaN(lon)) {
             return res.status(400).json({ error: 'Valid latitude and longitude are required' });
         }
 
+        if (!isAdmin) {
+            const actorId = String(req.user?.id || req.user?._id || req.ip);
+            const nomCount = (userNominatimTracker.get(actorId) || 0) + 1;
+            userNominatimTracker.set(actorId, nomCount);
+            if (nomCount > 25) {
+                logger.warn(`[Anti-Scrape] User ${actorId} exceeded Nominatim reverse cap (${nomCount}/min)`);
+                return res.status(429).json({
+                    error: 'Too many map reverse requests. Please wait a minute before trying again.'
+                });
+            }
+        }
+
         const result = await reverseNominatim({ lat, lon, zoom });
-        return res.json({ result });
+        if (result && addressTier !== 'premium' && result.address && result.address.house_number) {
+            // Strip door number from Basic reverse lookup response
+            const sanitizedAddress = { ...result.address };
+            delete sanitizedAddress.house_number;
+            return res.json({ result: { ...result, address: sanitizedAddress }, addressTier });
+        }
+        return res.json({ result, addressTier });
     } catch (err) {
         logger.error(`nominatimReverse error: ${err.message}`);
         return res.status(500).json({ error: 'Reverse lookup failed' });
+    }
+};
+
+// ============================================================================
+// 8. POST /api/rm/vat-check (HMRC Check a UK VAT number v2.0)
+// ============================================================================
+const checkVatNumber = async (req, res) => {
+    try {
+        const rawVrn = req.body?.vrn || req.query?.vrn;
+        if (!rawVrn || !String(rawVrn).trim()) {
+            return res.status(400).json({
+                success: false,
+                isValid: false,
+                error: 'VAT number (VRN) is required'
+            });
+        }
+
+        const result = await hmrcVatService.lookupVat(rawVrn);
+        return res.json(result);
+    } catch (err) {
+        logger.error(`checkVatNumber error: ${err.message}`);
+        return res.status(500).json({
+            success: false,
+            isValid: false,
+            error: 'Failed to process VAT verification request'
+        });
     }
 };
 
@@ -1189,10 +1852,12 @@ module.exports = {
     getStreets,
     validateAddress,
     locateAddress: locateAddressHandler,
+    insideLookup,
     findBusiness,
     getAreas,
     nominatimSearch,
     nominatimReverse,
+    checkVatNumber,
     parseAddressRow,
     cleanStreetName,
     normalizePostcode

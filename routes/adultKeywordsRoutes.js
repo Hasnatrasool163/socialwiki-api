@@ -22,5 +22,17 @@ router.get('/references/paginated', AdultKeywordsController.getPaginatedReferenc
 router.post('/translate', AdultKeywordsController.translateText);
 router.post('/references/bulk-process', AdultKeywordsController.bulkProcessReferences);
 
-module.exports = router;
+// OpenAI Text-Only NSFW / Adult Classification Pipeline
+router.get('/openai/stats', AdultKeywordsController.getOpenAiStats);
+router.post('/openai/reset-results', AdultKeywordsController.resetOpenAiResults);
+router.post('/openai/prompt', AdultKeywordsController.saveOpenAiPrompt);
+router.post('/openai/import-csv', AdultKeywordsController.importOpenAiCsv);
+router.post('/openai/import-results', AdultKeywordsController.importOpenAiResults);
+router.get('/openai/preview', AdultKeywordsController.previewOpenAiBatch);
+router.post('/openai/preview', AdultKeywordsController.previewOpenAiBatch);
+router.post('/openai/process-batch', AdultKeywordsController.processOpenAiBatch);
+router.get('/openai/results', AdultKeywordsController.getOpenAiResults);
+router.post('/openai/apply-verdicts', AdultKeywordsController.applyOpenAiVerdicts);
+router.get('/openai/export', AdultKeywordsController.exportOpenAiData);
 
+module.exports = router;

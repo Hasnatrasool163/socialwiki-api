@@ -4,25 +4,26 @@
  */
 
 const User = require('../../models/User');
+const { getEntitlements } = require('../../services/limiter/tierConstants');
 
 const getUsage = async (req, res) => {
     try {
-        const user = await User.findById(req.user.id).select('plan searchCount searchResetDate').lean();
+        const user = await User.findById(req.user.id).select('-password').lean();
         if (!user) return res.status(404).json({ success: false, message: 'User not found' });
 
-        const FREE_DAILY_LIMIT = parseInt(process.env.FREE_DAILY_LIMIT || '50', 10);
-        const limit = user.plan === 'paid' || user.plan === 'admin' ? null : FREE_DAILY_LIMIT;
-
-        const midnight = new Date();
-        midnight.setUTCHours(24, 0, 0, 0);
+        const entitlements = getEntitlements(user);
+        const isAdmin = user.role === 'admin' || user.plan === 'admin';
 
         return res.json({
             success: true,
             plan: user.plan,
-            used: user.searchCount || 0,
-            limit,
-            remaining: limit === null ? null : Math.max(0, limit - (user.searchCount || 0)),
-            resetAt: midnight.toISOString(),
+            level: entitlements.level,
+            used: entitlements.quotas.day.used,
+            limit: isAdmin ? null : entitlements.quotas.day.limit,
+            remaining: isAdmin ? null : entitlements.quotas.day.remaining,
+            resetAt: entitlements.quotas.day.resetAt,
+            quotas: entitlements.quotas,
+            entitlements
         });
     } catch (err) {
         return res.status(500).json({ success: false, error: err.message });
